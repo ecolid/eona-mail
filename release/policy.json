@@ -8,5 +8,7 @@
   "automaticDevelopmentReleases": false,
   "externalInstanceUpdates": "explicit-version",
   "repositoryVisibilityChange": "separate-reviewed-action",
-  "requireFullLocalEvidence": true
+  "requireFullLocalEvidence": true,
+  "pairedPreviewSite": "https://demo-mail.eona.top",
+  "requirePreviewSiteMatch": true
 }
