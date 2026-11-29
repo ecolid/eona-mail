@@ -107,7 +107,19 @@ export function bindMailListSurface({document:doc,readScope,preparedScope,needsP
  const surface=()=>{reset();if(readScope()!==preparedScope()||needsPreparation())enhance();else if(reading()&&hasSelection())exitSelection()};
  doc.addEventListener('mail:surface',surface);return {dispose(){doc.removeEventListener('mail:surface',surface)}};
 }
-export function mailListActionsBrowserScript(){return [bindMailRowPointerInput,createMailRowPainter,bindMailListSurface,mailRangeSelection,mailTwoFingerIntent,mailRemoveRows,mailReconcileList,mailAnimateListCommit,mailItemActions,mailBatchActions,mailActionBackdrop,installMailListActions].map(fn=>fn.toString()).join('\n');}
+export function mailQuoteDraft(messages,{reply=false,batch=false}={}){
+ const first=messages[0],subject=first.subject||'';
+ const prefix=reply?'Re: ':'Fwd: ',alreadyPrefixed=reply?/^re:/i:/^fwd?:/i;
+ const heading=batch&&messages.length>1?'转发 '+messages.length+' 封邮件':alreadyPrefixed.test(subject)?subject:prefix+subject;
+ const document={ops:[{insert:'\n'},...messages.map(message=>({insert:{mailQuote:{
+  ...message.quote,title:batch?'转发邮件 · '+(message.subject||'无主题'):reply?'原邮件':'转发邮件'
+ }}})),{insert:'\n'}]};
+ const attachments=reply?[]:[...new Map(messages.flatMap(m=>(m.attachments||[]).map(file=>[file.id,file]))).values()];
+ if(JSON.stringify(document).length>180000||attachments.length>20)throw Error('引用或附件过多，请减少选中的邮件后重试。');
+ return {address:reply?first.address:'',subject:heading.slice(0,300),document,attachments};
+}
+
+export function mailListActionsBrowserScript(){return [bindMailRowPointerInput,createMailRowPainter,bindMailListSurface,mailRangeSelection,mailTwoFingerIntent,mailRemoveRows,mailReconcileList,mailAnimateListCommit,mailItemActions,mailBatchActions,mailActionBackdrop,mailQuoteDraft,installMailListActions].map(fn=>fn.toString()).join('\n');}
 export function installMailListActions(){
  const list=document.getElementById('list'),root=document.getElementById('app');
  const selector='.mail[data-mail-id],.mail[data-sent-open],.mail[data-draft-open],.mail[data-directory-open]';
@@ -167,9 +179,9 @@ export function installMailListActions(){
   if(key==='block')return blockSender(value.from_addr);
   if(['trash','restore','star','unstar','read','unread'].includes(key))return act(item.id,key);
   if(key==='reply'||key==='forward'){
-   const result=await api(item.kind==='sent'?'/api/mail-workspace/sent/'+encodeURIComponent(item.id):'/api/email/'+encodeURIComponent(item.id));if(generation!==MailWorkspace.identityGeneration)return;
-   const mail=result.email||result.message,subject=mail.subject||'',body=mail.text_body||mail.body||'',from=mail.from_addr||mail.from?.address||'';
-   return openMailCompose({address:key==='reply'?from:'',subject:(key==='reply'?/^re:/i:/^fwd?:/i).test(subject)?subject:(key==='reply'?'Re: ':'Fwd: ')+subject,body:'\n\n'+(key==='reply'?'原邮件：':'转发邮件：')+'\n'+body});
+   const quote=await api('/api/mail-workspace/quote/'+item.kind+'/'+encodeURIComponent(item.id));
+   if(generation!==MailWorkspace.identityGeneration)return;
+   return openMailCompose(mailQuoteDraft([quote],{reply:key==='reply'}));
   }
  };
  const showMore=(row,returnFocus,requested)=>{
@@ -253,8 +265,13 @@ export function installMailListActions(){
    busy=true;paintSelection();const completed=[],failed=[],before=new Map();
    try{
     if(op==='forward'){
-     const parts=[];for(const id of ids){const result=await api('/api/mail-workspace/sent/'+encodeURIComponent(id));if(generation!==MailWorkspace.identityGeneration)return;const m=result.message;if(!m)throw Error('邮件内容未能读取，请重试。');parts.push('主题：'+(m.subject||'无主题')+'\n'+(m.text_body||m.body||''))}
-     await exitSelection();return openMailCompose({subject:ids.length===1?'Fwd: '+(values.get(ids[0])?.subject||''):'转发 '+ids.length+' 封邮件',body:parts.join('\n\n────────\n\n')});
+     const messages=[];
+     for(const id of ids){
+      messages.push(await api('/api/mail-workspace/quote/sent/'+encodeURIComponent(id)));
+      if(generation!==MailWorkspace.identityGeneration)return;
+     }
+     const draft=mailQuoteDraft(messages,{batch:true});
+     await exitSelection();return openMailCompose(draft);
     }
     for(const id of ids){if(generation!==MailWorkspace.identityGeneration)return;const value=values.get(id);try{
      if(!value)throw Error('项目已变化');let result;

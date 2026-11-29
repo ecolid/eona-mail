@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "lockfileSha256": "16e33610d0b7c71f3c443bc849bdcb620c12761b75709591455ed09543118579",
+  "lockfileSha256": "80317d5391d046a48c053cdf861209e2a41bbca191be55f3663b6df1866c6ebd",
   "packages": [
     {
       "name": "@esbuild/aix-ppc64",
