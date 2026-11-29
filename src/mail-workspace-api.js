@@ -7,6 +7,7 @@ import {mailAssetRequest,readMailAssets,assetMeta} from './mail-workspace-assets
 import {initializeMailWorkspace,projectDraft,projectSent,mailSendRequest} from './mail-send.js';
 import {mailSentSearch} from './mail-sent-search.js';
 import {mailAddressParts} from './mail-reader-view.js';
+import {normalizeMailQuote} from './mail-quote.js';
 const readProjections=new WeakMap();
 // Account-owned drafts, contact preferences and explicit send intents.
 export async function mailWorkspaceRequest(request,env,owner) {
@@ -18,6 +19,35 @@ export async function mailWorkspaceRequest(request,env,owner) {
  if(!['GET','PUT','DELETE','POST'].includes(request.method))return reply({error:'method_not_allowed'},405);
  await initializeMailWorkspace(env.MAILDB);
  const project=projectDraft;
+ const quotePath=/^\/api\/mail-workspace\/quote\/(received|sent)\/([a-zA-Z0-9-]{1,80})$/.exec(path);
+ if(quotePath&&request.method==='GET'){
+  const [,kind,id]=quotePath,received=kind==='received';
+  try{
+   let mail,html='';
+   if(received){
+    if(!/^\d+$/.test(id))return reply({error:'邮件编号无效。'},400);
+    mail=await env.MAILDB.prepare('SELECT subject,from_addr,text_body,html_key FROM emails WHERE id=?').bind(id).first();
+    if(mail?.html_key){
+     const source=await env.ATTACH?.get(mail.html_key);
+     if(!source)return reply({error:'原邮件排版暂时无法读取，请重试。'},503);
+     html=await new Response(source.body).text();
+    }
+   }else{
+    const row=await env.MAILDB.prepare("SELECT * FROM mail_outbox WHERE owner=? AND id=? AND state IN ('sent','partial')").bind(owner,id).first();
+    mail=projectSent(row);html=mail?.view_html||'';
+   }
+   if(!mail)return reply({error:'未找到原邮件。'},404);
+   const subject=mail.subject||'',text=String(mail.text_body||mail.body||'');
+   return reply({
+    subject,address:mail.from_addr||mail.from?.address||'',
+    quote:normalizeMailQuote({title:subject.slice(0,300),html,text:html&&text.length>50000?'':text}),
+    attachments:received?[]:(mail.attachments||[]).filter(file=>file?.url==='/api/mail-workspace/assets/'+file.id)
+   });
+  }catch(error){
+   if(error.message==='邮件引用内容过长或无效。')return reply({error:error.message},413);
+   return reply({error:'原邮件暂时无法读取，请重试。'},503);
+  }
+ }
  if(path==='/api/mail-workspace/source-health'&&request.method==='GET'){try{return reply(env.MAIL_SOURCE_HEALTH?await env.MAIL_SOURCE_HEALTH():{accounts:[]})}catch{return reply({error:'source_status_unavailable'},503)}}
  if(request.method==='GET'){const asset=await mailAssetRequest(request,env.MAILDB,owner);if(asset)return asset}
  if(request.method==='GET'){const sendRead=await mailSendRequest(request,env,owner);if(sendRead)return sendRead;}

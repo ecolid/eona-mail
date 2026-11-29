@@ -1,3 +1,5 @@
+import {mailQuoteAssets,normalizeMailQuote,renderMailQuote} from './mail-quote.js';
+
 // Structured editor input is rendered from an allowlist; browser HTML is never trusted.
 const escape=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 export function mailAssetId(src){const m=/^(?:https?:\/\/[^/]+)?\/api\/mail-workspace\/assets\/([a-zA-Z0-9-]{1,80})$/.exec(String(src));return m?.[1]||null}
@@ -11,6 +13,11 @@ export function normalizeMailDocument(value){
   let insert;if(typeof op.insert==='string'){chars+=op.insert.length;if(chars>50000)throw Error('邮件正文最多50000字。');insert=op.insert}
   else if(op.insert&&typeof op.insert.image==='string'&&(mailAssetId(op.insert.image)||/^https:\/\/[^\s<>"\x00-\x1f]+$/i.test(op.insert.image)))insert={image:mailAssetId(op.insert.image)?'/api/mail-workspace/assets/'+mailAssetId(op.insert.image):op.insert.image};
   else if(op.insert?.divider===true)insert={divider:true};
+  else if(op.insert?.mailQuote){
+   const mailQuote=normalizeMailQuote(op.insert.mailQuote);chars+=mailQuote.title.length+mailQuote.text.length;
+   if(chars>50000)throw Error('邮件正文最多50000字。');
+   insert={mailQuote};
+  }
   else throw Error('邮件含不支持的插入内容。');
   const a={},raw=op.attributes||{};
   for(const key of ['bold','italic','underline','strike','code','blockquote'])if(raw[key]===true)a[key]=true;
@@ -30,7 +37,9 @@ export function normalizeMailDocument(value){
  }
  return {ops};
 }
-export function mailDocumentAssets(document){return [...new Set((document?.ops||[]).map(o=>mailAssetId(o.insert?.image)).filter(Boolean))]}
+export function mailDocumentAssets(document){
+ return [...new Set((document?.ops||[]).flatMap(({insert})=>insert?.mailQuote?mailQuoteAssets(insert.mailQuote):[mailAssetId(insert?.image)]).filter(Boolean))];
+}
 export function renderMailDocument(document,{imageSource=id=>'/api/mail-workspace/assets/'+id}={}){
  if(!document)return null;document=normalizeMailDocument(document);
  let lines=[],buffer='',plain='',list=null;
@@ -44,6 +53,13 @@ export function renderMailDocument(document,{imageSource=id=>'/api/mail-workspac
  };
  for(const op of document.ops){const a=op.attributes||{};
   if(typeof op.insert==='object'){
+   if(op.insert.mailQuote){
+    closeList();if(buffer)line({});
+    const quote=op.insert.mailQuote,{html,text}=renderMailQuote(quote,imageSource);
+    lines.push('<blockquote style="margin:16px 0;padding-left:12px;border-left:2px solid #d8dde5"><p><strong>'+escape(quote.title)+'</strong></p>'+(html||'<p>'+escape(text).replaceAll('\n','<br>')+'</p>')+'</blockquote>');
+    plain+='\n\n'+quote.title+'\n'+text+'\n\n';
+    continue;
+   }
    if(op.insert.divider){closeList();if(buffer)line({});lines.push('<hr style="border:0;border-top:1px solid #d8dde5;margin:16px 0">');plain+='\n';continue}
    const src=op.insert.image,id=mailAssetId(src),safe=id?imageSource(id):src;
    if(!safe)throw Error('图片已失效，请重新插入。');
