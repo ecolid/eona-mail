@@ -176,9 +176,22 @@ test('subscription batch removes each stable source key and undo returns the ori
 
 test('sent multi-forward reads all selected messages into one unsent compose and a read failure retains selection',async()=>{
  const f=fixture('sent'),c=f.context;let draft,calls=0,fail=true;
- c.api=async path=>{calls++;if(fail&&path.endsWith('/3'))throw Error('offline');return {message:{subject:'主题 '+path.split('/').at(-1),text_body:'实际正文 '+path.split('/').at(-1)}}};c.openMailCompose=value=>draft=value;c.mailToast=()=>{};
+ c.api=async path=>{
+  assert.match(path,/^\/api\/mail-workspace\/quote\/sent\/\d+$/);
+  calls++;
+  const id=path.split('/').at(-1);
+  if(fail&&id==='3')throw Error('offline');
+  return {subject:'主题 '+id,quote:{title:'主题 '+id,html:'<p>实际正文 '+id+'</p>',text:'实际正文 '+id}};
+ };
+ c.openMailCompose=value=>draft=value;c.mailToast=()=>{};
  f.enter();const bar=c.document.body.querySelector('.mail-selection-toolbar');await bar.onclick({target:bar.querySelector('[data-list-action=all]')});await bar.onclick({target:bar.querySelector('[data-list-action=forward]')});assert.equal(draft,undefined);assert.equal(f.selected().length,5);assert.equal(calls,3);
- fail=false;await bar.onclick({target:bar.querySelector('[data-list-action=forward]')});assert.equal(f.binding.selecting,false);assert.match(draft.subject,/5/);for(let n=1;n<=5;n++)assert(draft.body.includes('实际正文 '+n));
+ fail=false;await bar.onclick({target:bar.querySelector('[data-list-action=forward]')});assert.equal(f.binding.selecting,false);assert.match(draft.subject,/5/);
+ const quotes=draft.document.ops.flatMap(op=>op.insert.mailQuote?[op.insert.mailQuote]:[]);
+ assert.equal(quotes.length,5);
+ for(let n=1;n<=5;n++){
+  assert.equal(quotes[n-1].text,'实际正文 '+n);
+  assert.equal(quotes[n-1].html,'<p>实际正文 '+n+'</p>');
+ }
 });
 
 // The list alone sees downward intent, while the shell cancels the same move

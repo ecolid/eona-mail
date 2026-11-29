@@ -194,3 +194,31 @@ test('unread batch keeps a nearby row and header actions work while scrolling',a
   await expect.poll(()=>scroller.evaluate(n=>n.scrollTop)).toBe(0);
   await evidence(info,{batchSize:2,anchorRetained:true,firstTapOpenedFilter:true,topControl:geometry});
 });
+
+test('mail forward opens and reopens a formatted quote on narrow screens',async({page},info)=>{
+  const f=await prepare(page,{port:8792,path:'/journeys'},390);
+  const row=f.locator('.mail-action-row').filter({has:f.locator('[data-mail-id="1259"]')});
+  await row.locator('.mail-open').click({button:'right'});
+  await f.locator('.mail-action-sheet [data-list-action=forward]').click();
+  const form=f.locator('#mail-compose-form');
+  await expect(form).toBeVisible();
+  const quote=form.frameLocator('.mail-editor-quote iframe');
+  await expect(quote.locator('table')).toBeVisible();
+  await expect(quote.getByRole('link',{name:'查看任务详情'}).first()).toHaveAttribute('href','https://example.test/item/0');
+  const field=form.locator('[name=subject]');
+  const subject=(await field.inputValue())+' · '+info.project.name;
+  await field.fill(subject);
+  const url='http://127.0.0.1:8792/api/mail-workspace';
+  await expect.poll(async()=>{
+    const {drafts}=await (await page.request.get(url)).json();
+    return drafts.find(d=>d.subject===subject)?.document?.ops.some(op=>op.insert.mailQuote);
+  }).toBe(true);
+  await f.locator('[data-compose-close]').click();
+  await expect(form).not.toBeVisible();
+  await f.evaluate(()=>{state.folder='drafts';state.q='';return loadList()});
+  await f.locator('.mail-action-row').filter({hasText:subject}).locator('.mail-open').click();
+  await f.locator('[data-workspace-edit]').click();
+  await expect(form).toBeVisible();
+  await expect(quote.getByRole('link',{name:'查看任务详情'}).first()).toHaveAttribute('href','https://example.test/item/0');
+  await evidence(info,{method:'browser-menu-and-draft-round-trip',narrow:390,table:true,labelledLink:true,restored:true});
+});
