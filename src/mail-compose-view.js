@@ -74,7 +74,7 @@ export function installMailComposer() {
  window.openMailCompose=async(contact={address:''})=>{
   const ticket=++intent;returnFocus=document.activeElement;
   try{await workspace.load();await finishComposition();if(editor.busy)await editor.settled();await flush();if(ticket!==intent)return;if(dirty){show({...active,unsaved:true});return}
-   const next={id:crypto.randomUUID(),to:contact.address||'',subject:contact.subject||'',body:contact.body||'',rev:0,unsaved:true};const ready=beginEditing(next.id);if(ticket===intent)show(next,false);await ready;
+   const next={id:crypto.randomUUID(),to:contact.address||'',subject:contact.subject||'',body:contact.body||'',document:contact.document||null,attachments:contact.attachments||[],rev:0,unsaved:true};const ready=beginEditing(next.id);if(ticket===intent)show(next,false);await ready;
   }catch(error){mailToast(error.message,{tone:'error'})}
  };
  window.openMailDraft=async id=>{const ticket=++intent;returnFocus=document.activeElement;try{await workspace.load();await finishComposition();if(editor.busy)await editor.settled();await flush();if(ticket!==intent)return;if(dirty){show({...active,unsaved:true});return}const draft=workspace.data.drafts.find(d=>d.id===id),ready=beginEditing(id);if(draft){show(draft,false);lock(true)}const fresh=await ready;if(ticket===intent&&(draft||fresh))show(draft?.unsaved?draft:{...draft,...fresh},false)}catch(error){mailToast(error.message,{tone:'error'})}};

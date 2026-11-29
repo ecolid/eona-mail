@@ -6,9 +6,40 @@ export function createMailEditor(host,{onChange,onUpload,onRemove,onStatus}){
  const format=(name,title,icon,value='')=>'<button type="button" class="mail-editor-tool" data-format="'+name+'" data-value="'+value+'" aria-label="'+title+'" aria-pressed="false" title="'+title+'">'+icon+'</button>';
  host.innerHTML='<div class="mail-editor-insert" role="toolbar" aria-label="插入内容">'+button('undo','撤销',icons.undo)+button('redo','重做',icons.redo)+'<span class="mail-editor-separator"></span>'+button('image','插入图片',icons.image,'图片')+button('attachment','添加附件',icons.clip,'附件')+button('link','插入链接',icons.link,'链接')+'<button type="button" class="mail-editor-tool mail-format-toggle" data-editor="format" aria-expanded="false" aria-controls="mail-editor-formats" aria-label="展开或收起排版工具"><span class="mail-format-symbol">Aa</span><span>格式</span></button></div><div class="mail-editor-formats" id="mail-editor-formats" role="toolbar" aria-label="文字排版"><select data-editor-select="font" aria-label="字体"><option value="">默认字体</option><option value="serif">衬线字体</option><option value="monospace">等宽字体</option></select><select data-editor-select="size" aria-label="字号"><option value="small">小号</option><option value="" selected>标准</option><option value="large">大号</option><option value="huge">特大</option></select><select data-editor-select="header" aria-label="段落样式"><option value="">正文</option><option value="1">标题一</option><option value="2">标题二</option><option value="3">标题三</option></select><span class="mail-editor-separator"></span>'+format('bold','加粗',icons.bold)+format('italic','斜体',icons.italic)+format('underline','下划线',icons.underline)+format('strike','删除线',icons.strike)+'<label class="mail-color-tool" title="文字颜色"><span>文字颜色</span><input type="color" data-editor-color="color" value="#172033" aria-label="文字颜色"></label><label class="mail-color-tool" title="高亮颜色"><span>高亮颜色</span><input type="color" data-editor-color="background" value="#fff0a6" aria-label="高亮颜色"></label><span class="mail-editor-separator"></span>'+format('list','无序列表',icons.bullet,'bullet')+format('list','有序列表',icons.ordered,'ordered')+format('indent','增加缩进',icons.indent,'+1')+'<select data-editor-select="align" aria-label="对齐"><option value="">左对齐</option><option value="center">居中</option><option value="right">右对齐</option><option value="justify">两端对齐</option></select>'+format('blockquote','引用',icons.quote)+format('code-block','代码块',icons.code)+button('rule','插入分隔线',icons.rule)+button('clean','清除格式',icons.clean)+'</div><div class="mail-editor-content"></div><div class="mail-editor-files" aria-label="邮件附件"></div><input type="file" data-editor-file hidden multiple><input type="file" data-editor-image hidden multiple accept="image/png,image/jpeg,image/gif,image/webp">';
  const BlockEmbed=Quill.import('blots/block/embed');class Divider extends BlockEmbed{static blotName='divider';static tagName='hr';static value(){return true}}Quill.register(Divider,true);
+ class MailQuote extends BlockEmbed{
+  static blotName='mailQuote';
+  static tagName='div';
+  static className='mail-editor-quote';
+  static create(quote){
+   const node=super.create();
+   node.mailQuote=quote;
+   node.contentEditable='false';
+   const label=document.createElement('strong');
+   label.textContent=quote.title;
+   const frame=document.createElement('iframe');
+   frame.setAttribute('sandbox','allow-same-origin');
+   frame.setAttribute('title',quote.title);
+   frame.tabIndex=-1;
+   frame.addEventListener('load',()=>{
+    const doc=frame.contentDocument;
+    if(!doc?.body)return;
+    doc.addEventListener('click',event=>{if(event.target.closest('a'))event.preventDefault()});
+    makeMailResponsive(doc,doc.body);
+    const fit=()=>{frame.style.height=doc.body.scrollHeight+'px'};
+    fit();
+    doc.defaultView.addEventListener('resize',fit);
+   });
+   const contents=quote.html||'<p>'+esc(quote.text).replaceAll('\n','<br>')+'</p>';
+   frame.srcdoc='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src \'self\' https:; style-src \'unsafe-inline\'"><style>body{margin:0;font:15px/1.65 Arial,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>'+contents;
+   node.append(label,frame);
+   return node;
+  }
+  static value(node){return node.mailQuote}
+ }
+ Quill.register(MailQuote,true);
  const Image=Quill.import('formats/image');class MailImage extends Image{static create(value){const node=super.create(value);node.setAttribute('alt','插入的图片');return node}static sanitize(url){return /^(?:https?:\/\/[^/]+)?\/api\/mail-workspace\/assets\/[a-zA-Z0-9-]{1,80}$/.test(url)?url:super.sanitize(url)}}Quill.register(MailImage,true);
  host.insertBefore(host.querySelector('.mail-editor-files'),host.querySelector('.mail-editor-content'));
- const editor=new Quill(host.querySelector('.mail-editor-content'),{theme:null,placeholder:'写下邮件内容…',formats:['bold','italic','underline','strike','code','font','size','color','background','script','link','header','list','indent','align','direction','blockquote','code-block','image','divider'],modules:{toolbar:false,history:{delay:800,maxStack:100,userOnly:true}}});
+ const editor=new Quill(host.querySelector('.mail-editor-content'),{theme:null,placeholder:'写下邮件内容…',formats:['bold','italic','underline','strike','code','font','size','color','background','script','link','header','list','indent','align','direction','blockquote','code-block','image','divider','mailQuote'],modules:{toolbar:false,history:{delay:800,maxStack:100,userOnly:true}}});
  editor.root.setAttribute('role','textbox');editor.root.setAttribute('aria-label','邮件正文');editor.root.setAttribute('aria-multiline','true');
  let muted=false,locked=false,busy=false,files=[],range={index:0,length:0};
  const selection=()=>editor.getSelection()||range||{index:Math.max(0,editor.getLength()-1),length:0};
