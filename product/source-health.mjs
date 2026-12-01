@@ -35,7 +35,7 @@ export async function sourceHealthAPI(path,body,store,config,{clock=Date.now}={}
  }
  if(path==='/internal/product/source-coverage'){
   const folders=await sourceFolders(store.db,account),folder=folders.find(f=>f.name===body.folder);
-  if(folder&&body.error==='source_folder_unavailable'){
+  if(folder&&['source_folder_unavailable','source_imap_quota'].includes(body.error)){
    const old=await store.db.prepare('SELECT * FROM product_source_audit WHERE account=? AND folder=?').bind(account.id,folder.name).first();
    await store.db.prepare('INSERT INTO product_source_audit VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,folder) DO UPDATE SET checked_at=excluded.checked_at,error=excluded.error').bind(account.id,folder.name,old?.validity||'',old?.remote_count||0,old?.proven_count||0,old?.missing_json||'[]',stamp(clock),body.error).run();return {ok:true};
   }
