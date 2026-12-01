@@ -347,7 +347,11 @@
         },
         {
           "file": "test-mail-range-touch.mjs",
-          "name": "a short right swipe closes an already open row, including a start over its quick controls"
+          "name": "a right swipe closes an already open row, including a start over its quick controls"
+        },
+        {
+          "file": "test-mail-list-actions.mjs",
+          "name": "row settlement follows travel and signed release velocity"
         },
         {
           "file": "test-mail-range-touch.mjs",
