@@ -33,6 +33,36 @@ class IMAP:
 class CollectorTests(unittest.TestCase):
     account={'id':'one'}
     folder={'name':'INBOX','kind':'inbox'}
+
+    def test_provider_quota_preserves_cursor_and_suspends_account_until_due(self):
+        imap=IMAP([1,2]);imap.login=lambda *_:None;imap.logout=lambda:None
+        account={'id':'one','imap':{'host':'imap.example.test','port':993,'user':'one','password_env':'MAIL_PASSWORD','folders':[self.folder]}}
+        config={'mode':'personal','accounts':[account]}
+        api=API();api.known=['1'];original=imap.uid;call=api.call
+        previous={'account':'one','folder':'INBOX','validity':'42','last_uid':1,'backfill_cursor':1,'backfill_until':1}
+        def snapshot(path,body=None):
+            if path.endswith('/status') and not path.endswith('/source-status'):
+                return {'sources':api.states or [previous]}
+            return call(path,body)
+        api.call=snapshot
+        def blocked(command,*args):
+            if command.lower()=='fetch':return 'NO',[b'Fetch volume limit exceed']
+            return original(command,*args)
+        imap.uid=blocked
+        connect=lambda *a,**kw:imap
+        with patch.object(worker.time,'time',return_value=1000):
+            status=worker.run_once(config,{'MAIL_PASSWORD':'value'},api,connect=connect)
+        self.assertEqual(status[0]['error'],'source_imap_quota')
+        self.assertEqual(api.states[-1]['last_uid'],1)
+        api.states[-1]['checked_at']='1970-01-01T00:16:40Z'
+        with patch.object(worker.time,'time',return_value=1899):
+            status=worker.run_once(config,{},api,connect=lambda *a,**kw:self.fail('quota cooldown opened IMAP'))
+        self.assertEqual(status[0]['error'],'source_imap_quota')
+        imap.uid=original
+        with patch.object(worker.time,'time',return_value=1900):
+            status=worker.run_once(config,{'MAIL_PASSWORD':'value'},api,connect=connect)
+        self.assertEqual(status[0]['state'],'ok')
+        self.assertEqual([r['source']['uid'] for r in api.receipts],['2'])
     def test_new_mail_precedes_bounded_history_and_advances_only_receipted_uids(self):
         api=API();imap=IMAP(range(1,7))
         first=worker.collect_folder(imap,api,self.account,self.folder,limit=2)

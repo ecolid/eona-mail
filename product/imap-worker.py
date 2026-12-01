@@ -34,6 +34,7 @@ def uids(client,start,end='*'):
 def read_original(client,uid,gmail_metadata=False):
     attributes='UID FLAGS INTERNALDATE'+(' X-GM-MSGID X-GM-LABELS' if gmail_metadata else '')
     status,parts=client.uid('fetch',str(uid),'('+attributes+' BODY.PEEK[])')
+    protocol.check_fetch_quota(status,parts)
     records=[x for x in parts or [] if isinstance(x,tuple) and len(x)==2]
     if status!='OK':raise ValueError('source_fetch_failed')
     if len(records)==1 and isinstance(records[0][1],bytes) and records[0][1]:
@@ -119,15 +120,20 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
         save()
         if audit:coverage()
         return state
-    except Exception:
+    except Exception as error:
+        if isinstance(error,protocol.SourceQuotaError):state['error']=protocol.SOURCE_QUOTA_ERROR
         state['state']='error';api.call('/internal/product/source-status',state);raise
 
 def run_once(config,credentials,api,connect=imaplib.IMAP4_SSL):
     if config.get('mode')!='personal':raise ValueError('demo_worker_forbidden')
     snapshot=api.call('/internal/product/status');previous={(x['account'],x['folder']):x for x in snapshot['sources']};audits={(x['account'],x['folder']):x for x in snapshot.get('audits',[])};results=[]
+    cooling_accounts={row['account'] for row in previous.values() if protocol.source_quota_active(row.get('error'),row.get('checked_at'),time.time())}
     for account in config.get('accounts',[]):
         settings=account.get('imap')
         if not settings:continue
+        if account['id'] in cooling_accounts:
+            results.append({'account':account['id'],'state':'error','error':protocol.SOURCE_QUOTA_ERROR})
+            continue
         client=None
         try:
             client=connect(settings['host'],settings['port'],ssl_context=ssl.create_default_context(),timeout=30)
@@ -148,6 +154,10 @@ def run_once(config,credentials,api,connect=imaplib.IMAP4_SSL):
                             api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],'wire_folder':protocol.modified_utf7(folder['name']),'validity':validity,'uids':[str(uid) for uid in inventory.all_uids(client)]})
                         continue
                     state=collect_folder(client,api,account,folder,previous.get((account['id'],folder['name'])),audit=audit);results.append({'account':account['id'],'folder':folder['name'],'state':state['state']})
+                except protocol.SourceQuotaError:
+                    api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],'error':protocol.SOURCE_QUOTA_ERROR})
+                    results.append({'account':account['id'],'folder':folder['name'],'state':'error','error':protocol.SOURCE_QUOTA_ERROR})
+                    break
                 except Exception:
                     api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],'error':'source_folder_unavailable'})
                     results.append({'account':account['id'],'folder':folder['name'],'state':'error'})

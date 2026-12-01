@@ -38,9 +38,11 @@ def run_once(config,credentials,connect=imaplib.IMAP4_SSL,gmail_remote_factory=g
         with (root/'workspace-sync.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             engine=core.Sync(db,root/'objects',config['owner']['id'],accounts);engine.adopt()
+            cooling_accounts={account for account,error,checked_at in db.execute('SELECT account,error,checked_at FROM product_source_status WHERE error=?',(protocol.SOURCE_QUOTA_ERROR,)) if protocol.source_quota_active(error,checked_at,time.time())}
             for account in accounts:
                 connection=None;imap=account.config['imap'];name=imap['password_env'];password=os.environ.get(name) or credentials.get(name)
                 try:
+                    if account.key in cooling_accounts:raise RuntimeError(protocol.SOURCE_QUOTA_ERROR)
                     if not password:raise RuntimeError('source_credential_missing')
                     connection=connect(imap['host'],imap['port'],ssl_context=ssl.create_default_context(),timeout=30)
                     connection.login(imap['user'],password);protocol.identify(connection)
