@@ -1,8 +1,16 @@
 import {mailListScrollElement,mailCommitListContent} from './src/mail-mobile-view.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mailRangeSelection,mailTwoFingerIntent,mailListActionsBrowserScript,mailActionBackdrop} from './src/mail-list-actions.js';
+import {mailRangeSelection,mailTwoFingerIntent,mailListActionsBrowserScript,mailActionBackdrop,mailRowSwipeOpen} from './src/mail-list-actions.js';
 const points=(x,y,gap=48)=>[{clientX:x-gap/2,clientY:y},{clientX:x+gap/2,clientY:y}];
+test('row settlement follows travel and signed release velocity',()=>{
+ const settles=(position,velocity)=>mailRowSwipeOpen({position,velocity,width:184});
+ assert.equal(settles(36,0),false);
+ assert.equal(settles(36,-3),false);
+ assert.equal(settles(60,-.6),true);
+ assert.equal(settles(100,0),true);
+ assert.equal(settles(100,.6),false);
+});
 test('two parallel fingers select only after a deliberate vertical drag; pinch and sideways remain native',()=>{
  const start=points(150,100);
  assert.equal(mailTwoFingerIntent(start,points(153,105)),'');
