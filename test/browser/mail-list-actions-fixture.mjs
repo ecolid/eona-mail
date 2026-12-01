@@ -22,8 +22,8 @@ document.querySelector('nav').onclick=async event=>{const command=event.target.d
  if(command==='reverse'&&touch){emit('touchmove',points(x+100,y));emit('touchend',[]);touch=null;await next();record(command);return}
  if(command==='read'){record(command);return}
  if(command==='swipe-cycle'){
-  if(touch){emit('touchcancel',[]);touch=null}touch={target:row.querySelector('.mail-open')||row};emit('touchstart',points(x,y));emit('touchmove',points(x-150,y));emit('touchend',[]);await Promise.all(row.getAnimations().map(a=>a.finished.catch(()=>{})));record('cycle-open-settled');
-  const wrap=row.closest('.mail-action-row'),target=wrap.querySelector('.mail-row-tray button'),r=target.getBoundingClientRect(),sx=r.left+r.width/2;touch={target};emit('touchstart',points(sx,y));emit('touchmove',points(sx+70,y));await next();record('cycle-reverse-drag');emit('touchend',[]);touch=null;await Promise.all(row.getAnimations().map(a=>a.finished.catch(()=>{})));record('cycle-closed-settled');return;
+  if(touch){emit('touchcancel',[]);touch=null}touch={target:row.querySelector('.mail-open')||row};emit('touchstart',points(x,y));emit('touchmove',points(x-150,y));emit('touchend',[]);await Promise.all(row.closest('.mail-action-row').getAnimations().map(a=>a.finished.catch(()=>{})));record('cycle-open-settled');
+  const wrap=row.closest('.mail-action-row'),target=wrap.querySelector('.mail-row-tray button'),r=target.getBoundingClientRect(),sx=r.left+r.width/2;touch={target};emit('touchstart',points(sx,y));emit('touchmove',points(sx+70,y));await next();record('cycle-reverse-drag');emit('touchend',[]);touch=null;await Promise.all(row.closest('.mail-action-row').getAnimations().map(a=>a.finished.catch(()=>{})));record('cycle-closed-settled');return;
  }
  if(command==='reverse-row'||command==='reverse-tray'){
   if(touch){emit('touchend',[]);touch=null;await next()}
