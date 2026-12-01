@@ -239,19 +239,31 @@ export function installMailListActions(){
    // available. Admit the pair here; only a move proves native ownership.
    if(points.length===2){if(previousContact&&Math.abs(mailListScrollElement(list).scrollTop-previousContact.top)>1){event.mailGestureDecision='native-scroll';return false;}const first=points.find(p=>firstId!==undefined&&p.identifier===firstId)||points[0],anchor=rows().find(r=>identity(r).id===previousContact?.anchor)||rowAt(first.clientX,first.clientY);if(!anchor||identity(anchor)?.kind!==item.kind||points.some(p=>identity(rowAt(p.clientX,p.clientY))?.kind!==item.kind)){event.mailGestureDecision='outside-pair-scope';return false;}const id=identity(anchor).id;gesture={two:true,firstId:first.identifier,start:points.map(p=>({identifier:p.identifier,clientX:p.clientX,clientY:p.clientY})),anchor:id,last:id,base:new Set(selected),wasSelecting:selecting,owned:false,reserved:false};event.mailGestureDecision='pair-pending';return true}
    if(points.length!==1||event.target.closest('.mail-row-menu,[data-copy]')||!selecting&&event.target.closest('.mail-row-check'))return false;
-   const p=points[0],width=document.documentElement.clientWidth;if(p.clientX<20||p.clientX>width-20)return false;gesture={row,wrap:row.parentElement,pointer:pointerInput.primary(),firstId:p.identifier,selectionOnly:selecting,limit:rowLimit(row.parentElement),wasOpen:row.parentElement.hasAttribute('data-open'),x:p.clientX,y:p.clientY,lastX:p.clientX,lastAt:performance.now(),velocity:0,start:Math.min(0,row.getBoundingClientRect().left-row.parentElement.getBoundingClientRect().left),owned:false};return false;
+   const p=points[0],width=document.documentElement.clientWidth;if(p.clientX<20||p.clientX>width-20)return false;
+   const wrap=row.parentElement,wasOpen=wrap.hasAttribute('data-open');
+   gesture={row,wrap,pointer:pointerInput.primary(),firstId:p.identifier,selectionOnly:selecting,limit:rowLimit(wrap),wasOpen,x:p.clientX,y:p.clientY,lastX:p.clientX,lastAt:performance.now(),velocity:0,start:Math.min(0,row.getBoundingClientRect().left-wrap.getBoundingClientRect().left),owned:false};
+   // The already-visible row owns this contact before the shell tracks a
+   // possible drawer swipe. Native vertical pans can still cancel the row.
+   return wasOpen&&!selecting;
   },
   move(event){
    const g=gesture;if(!g)return false;
    // Waiting for 16px before cancelling lets iOS own the first small pan.
    if(g.two){if(event.touches.length!==2){cancel();return false}const points=[...event.touches],intent=mailTwoFingerIntent(g.owned?g.previous:g.start,points,g.owned);event.mailGestureDecision='pair-'+(intent||'pending');if(g.owned)g.previous=points.map(p=>({identifier:p.identifier,clientX:p.clientX,clientY:p.clientY}));if(intent==='native')return false;if(intent==='hold'){cancelAnimationFrame(scrollFrame);scrollFrame=0;if(event.cancelable)event.preventDefault();clearFeedback();return true}if(intent==='cancel'){const owned=cancel();if(owned&&event.cancelable)event.preventDefault();return owned}if(!event.cancelable){event.mailGestureDecision='pair-native-locked';cancel();return false}event.preventDefault();g.reserved=true;clearFeedback();if(!g.owned&&!intent)return true;if(!g.owned){g.owned=true;g.previous=points.map(p=>({identifier:p.identifier,clientX:p.clientX,clientY:p.clientY}));closeRow();selecting=true}clearFeedback();const p=points;range={x:(p[0].clientX+p[1].clientX)/2,y:(p[0].clientY+p[1].clientY)/2};cancelAnimationFrame(scrollFrame);updateRange();return true}
-   if(g.selectionOnly)return false;if(g.pointer!==undefined&&!event.mailPointer)return !!g.owned;if(event.touches.length!==1){cancel();return false}const p=event.touches[0],dx=p.clientX-g.x,dy=p.clientY-g.y;
+   if(g.selectionOnly)return false;if(event.touches.length!==1){cancel();return false}
+   const input=event.mailPointer?'pointer':'touch';
+   if(input==='touch'&&g.pointer!==undefined&&(!g.wasOpen||g.input==='pointer')){
+    if(g.owned&&event.cancelable)event.preventDefault();
+    return !!g.owned;
+   }
+   if(g.input==='touch'&&input==='pointer')return true;
+   const p=event.touches[0],dx=p.clientX-g.x,dy=p.clientY-g.y;
    if(!g.owned){
-    const intent=mailRowSwipeIntent(dx,dy,g.start<0);
+    const intent=mailRowSwipeIntent(dx,dy,g.wasOpen||g.start<0);
     if(!intent)return false;
     if(intent==='native'){gesture=null;closeRow();return false}
     if(!event.cancelable){cancel();return false}
-    if(opened!==g.wrap)closeRow();opened=g.wrap;g.owned=true;g.wrap.setAttribute('data-dragging','');clearFeedback();
+    if(opened!==g.wrap)closeRow();opened=g.wrap;g.owned=true;g.input=input;g.wrap.setAttribute('data-dragging','');clearFeedback();
    }
    event.preventDefault();const now=performance.now(),elapsed=Math.max(1,now-g.lastAt);if(p.clientX!==g.lastX)g.velocity=Math.max(-3.5,Math.min(3.5,(p.clientX-g.lastX)/elapsed));g.lastX=p.clientX;g.lastAt=now;const limit=g.limit;g.offset=Math.max(-limit,Math.min(0,g.start+dx));g.dx=dx;rowPainter.queue(g.wrap,g.offset);return true;
   },

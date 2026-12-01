@@ -1,3 +1,16 @@
+// Only the draft's own version receipt can confirm an upstream sync.
+export function mailDraftSaveStatus(active,data){
+ if(active?.previous_failure)return {message:'上次发送未成功，草稿会自动保存。',error:false};
+ if(data.drafts.some(draft=>draft.sync?.conflict_of===active?.id))return {message:'自动保存 · 另一端版本已单独保留',error:false};
+ const source=data.sync?.accounts?.find(account=>account.account===active?.from_id);
+ if(!active?.rev||!source)return {message:'自动保存',error:false};
+ const saved=data.drafts.find(draft=>draft.id===active.id);
+ const sync=saved?.sync;
+ if(sync?.account===active.from_id&&sync.base_rev===active.rev&&sync.state==='synced')return {message:'草稿已保存 · 已同步到原邮箱',error:false};
+ if(source.state==='error'&&source.error!=='state_operation_pending')return {message:'草稿已保存 · 原邮箱暂未同步',error:true};
+ return {message:'草稿已保存 · 等待原邮箱同步',error:false};
+}
+
 // The compose screen shares the mailbox shell and account-owned workspace.
 export function installMailComposer() {
  const workspace=MailWorkspace;
@@ -44,7 +57,10 @@ export function installMailComposer() {
   send.disabled=uploading||sending||!!attempt||!senders.length||!!active?.from_id&&!senders.some(s=>s.id===active.from_id&&s.available!==false);
  };
  const feedback=(value='',error=false)=>{clearTimeout(slowSaveTimer);if(status.textContent!==value)status.textContent=value;status.dataset.error=String(error)};
- const normalFeedback=()=>{const sync=(workspace.data.sync?.accounts||[]).find(a=>a.account===active?.from_id),blocked=!!workspace.data.sync?.configured&&(workspace.data.sync?.source_error||sync&&sync.state!=='ok'),otherVersion=workspace.data.drafts.some(d=>d.sync?.conflict_of===active?.id);feedback(active?.previous_failure?'上次发送未成功，草稿会自动保存。':blocked?'已保存在本站，原邮箱同步暂未完成。':otherVersion?'自动保存 · 另一端版本已单独保留':'自动保存',!!blocked);status.title=(active?.updated_at?'上次保存：'+new Date(active.updated_at).toLocaleTimeString():'输入会自动保存')+(sync?.last_success?'；原邮箱上次同步：'+new Date(sync.last_success).toLocaleTimeString():'')};
+ const normalFeedback=()=>{
+  const {message,error}=mailDraftSaveStatus(active,workspace.data);feedback(message,error);
+  status.title=active?.updated_at?'上次保存：'+new Date(active.updated_at).toLocaleTimeString():'输入会自动保存';
+ };
  const retry=panel.querySelector('[data-compose-retry]'),copyButton=panel.querySelector('[data-compose-copy]'),back=panel.querySelector('[data-compose-close]');
  const saveFailed=message=>{
   feedback(message,true);recovery.hidden=false;
@@ -153,7 +169,7 @@ export function toggleMailRecipient(value,address){
  if(part.trim())parts.push(part.trim());const same=p=>(/^[^<>]*<([^<>]+)>$/.exec(p)?.[1]||p).trim().toLowerCase()===address.toLowerCase();
  return (parts.some(same)?parts.filter(p=>!same(p)):[...parts,address]).join(', ');
 }
-export function mailComposeBrowserScript(){return createMailDraftLease.toString()+';'+installMailComposition.toString()+';'+toggleMailRecipient.toString()+';('+installMailComposer.toString()+')();';}
+export function mailComposeBrowserScript(){return mailDraftSaveStatus.toString()+';'+createMailDraftLease.toString()+';'+installMailComposition.toString()+';'+toggleMailRecipient.toString()+';('+installMailComposer.toString()+')();';}
 
 // Quill batches marked text until its compositionend microtask. Commit after it,
 // including the WebKit ordering where DOM updates follow the native event.
