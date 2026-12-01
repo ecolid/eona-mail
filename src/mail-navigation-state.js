@@ -42,6 +42,7 @@ export function createMailNavigation({owner,history,url,readRoute,readScroll,rea
   },
   surface(){if(!applying&&!readReader()&&current.reader){current={...current,reader:null,readerScroll:0};write()}},
   save:scroll,persist(){if(!applying)write()},
+  retainEntry(){if(!applying)write(true)},
   input(){inputEpoch++;if(applying&&current.reader&&!readReader()){
    // The exposed list has accepted a new intent. A historical reader waiting
    // for data must not reopen after this pan, even if its request succeeds.
@@ -66,7 +67,7 @@ export function createMailScrollPersistence({save,persist,now=()=>performance.no
  return {update(){save();if(!timer)timer=schedule(flush,Math.max(180,1000-(now()-last)))},flush,dispose(){cancel(timer);timer=0}};
 }
 export function installMailNavigation(owner){
- const list=document.getElementById('list'),view=document.getElementById('view');let pendingScroll=null;
+ const list=document.getElementById('list'),view=document.getElementById('view');let pendingScroll=null,composePop=0;
  const route=()=>Object.fromEntries(['folder','starred','alias','box','origin','category','actionOnly','q','searchOrder','directoryGroup'].map(k=>[k,state[k]]));
  const readReader=()=>!document.body.classList.contains('viewing')?null:state.workspaceMail?{id:String(state.workspaceMailKind==='sent'?state.sentSelected:state.cur),kind:'workspace-message',parent:state.workspaceSelected,messageKind:state.workspaceMailKind}:state.workspaceSelected?{id:state.workspaceSelected.id,kind:state.workspaceSelected.kind}:state.sentSelected?{id:state.sentSelected,kind:'sent'}:state.cur?{id:String(state.cur),kind:'inbox'}:null;
  const closeReader=({immediate=false}={})=>{pendingScroll?.();pendingScroll=null;clearMailReader();if(immediate)window.MailReaderPan?.finishReturn()};
@@ -75,7 +76,7 @@ export function installMailNavigation(owner){
   readScroll:()=>({listScroll:mailListScrollElement(list).scrollTop,readerScroll:view.scrollTop,loaded:['contacts','important','subscriptions'].includes(state.folder)?activeMailPage?.directoryLimit||80:listMore.offset||100}),
   applyRoute:(next,reader)=>{pendingScroll?.();pendingScroll=null;invalidateMailSearch();Object.assign(state,next);state.queryScope=['drafts','contacts','important','subscriptions','sent'].includes(state.folder)?state.folder:'mail';state.queries||={};state.queries[state.queryScope]=next.q;document.getElementById('q').value=next.q;state.cur=reader?.kind==='inbox'?reader.id:null;state.curMail=null;state.sentSelected=reader?.kind==='sent'?reader.id:null;state.readerFolder=state.queryScope;activateMailQueryScope()},
   restoreList:async(snapshot,current)=>{
-   mailDrawer.close();EonaUI.dismissPopovers?.();for(const dialog of [...document.querySelectorAll('dialog[open]')].reverse()){const cancel=new Event('cancel',{cancelable:true});dialog.dispatchEvent(cancel);if(!cancel.defaultPrevented)EonaUI.closeDialog(dialog)}if(document.body.classList.contains('mail-composing'))await closeMailComposer();
+   mailDrawer.close();EonaUI.dismissPopovers?.();for(const dialog of [...document.querySelectorAll('dialog[open]')].reverse()){const cancel=new Event('cancel',{cancelable:true});dialog.dispatchEvent(cancel);if(!cancel.defaultPrevented)EonaUI.closeDialog(dialog)}
    if(!current())return;updateMailNavigation();loadSide().catch(()=>{});const entry=activateMailPage();if(['contacts','important','subscriptions'].includes(state.folder))entry.directoryLimit=Math.max(80,snapshot.loaded);
    const result=await loadList();if(result?.ok===false)throw Error('列表恢复失败，请重试。');if(snapshot.reader?.kind==='inbox'&&!state.cur)snapshot.reader=null;while(current()&&!['sent','drafts','contacts','important','subscriptions','settings','routes'].includes(state.folder)&&!listMore.done&&listMore.offset<snapshot.loaded){const before=listMore.offset;await loadMore();if(before===listMore.offset)break}
   },
@@ -90,7 +91,18 @@ export function installMailNavigation(owner){
  // previous history read is pending. Do not synthesize a scroll to prove it.
  for(const type of ['pointerdown','touchstart','wheel','keydown'])list.addEventListener(type,()=>nav.input(),{capture:true,passive:true});
  list.addEventListener('scroll',save,{capture:true,passive:true});view.addEventListener('scroll',save,{passive:true});window.addEventListener('pagehide',()=>scrollPersistence.flush());
- window.addEventListener('popstate',event=>{try{window.MailReturnDiagnostic?.navigation?.(event,'before')}catch{}const handled=nav.pop(event.state,false,event.hasUAVisualTransition===true);try{window.MailReturnDiagnostic?.navigation?.(event,'after')}catch{}if(handled)event.stopImmediatePropagation()},{capture:true});
+ window.addEventListener('popstate',event=>{
+  try{window.MailReturnDiagnostic?.navigation?.(event,'before')}catch{}
+  const pop=()=>nav.pop(event.state,false,event.hasUAVisualTransition===true);
+  const ticket=++composePop;
+  if(document.body.classList.contains('mail-composing')&&normalizeMailNavigation(event.state?.eonaMailPage,owner)){
+   event.stopImmediatePropagation();
+   closeMailComposer().then(ok=>{if(ticket===composePop){if(ok)pop();else nav.retainEntry()}});
+   return;
+  }
+  const handled=pop();try{window.MailReturnDiagnostic?.navigation?.(event,'after')}catch{}
+  if(handled)event.stopImmediatePropagation();
+ },{capture:true});
  document.addEventListener('mail:surface',()=>nav.surface());return nav;
 }
 export function mailNavigationBrowserScript(){return [normalizeMailNavigation,mailNavigationKey,createMailNavigation,createMailScrollPersistence,installMailNavigation].map(fn=>fn.toString()).join('\n');}

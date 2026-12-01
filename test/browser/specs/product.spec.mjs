@@ -78,11 +78,64 @@ test('search-first-press-clear-close-and-submit',async({page},info)=>{
 
 test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
   const f=await prepare(page,{port:8793,path:'/row-actions'});
+  const row=f.locator('.mail-action-row').first();
+  const swipe=async (moves,{delay=0,cancel=false,fromTray=false}={})=>row.evaluate(async(wrap,{moves,delay,cancel,fromTray})=>{
+    const face=wrap.querySelector('.mail'),control=fromTray?wrap.querySelector('.mail-row-tray button'):face.querySelector('.mail-open');
+    const rect=control.getBoundingClientRect(),x=Math.max(25,Math.min(rect.left+rect.width*.5,innerWidth-25)),y=rect.top+rect.height/2;
+    const point=(dx=0,dy=0)=>({identifier:1,clientX:x+dx,clientY:y+dy});
+    const emit=(type,touches,changedTouches=touches)=>{
+      const event=new Event(type,{bubbles:true,cancelable:true});Object.defineProperties(event,{touches:{value:touches},changedTouches:{value:changedTouches}});control.dispatchEvent(event);return event.defaultPrevented;
+    };
+    emit('touchstart',[point()]);
+    const handled=[];
+    for(const [dx,dy] of moves){if(delay)await new Promise(resolve=>setTimeout(resolve,delay));handled.push(emit('touchmove',[point(dx,dy)]))}
+    emit(cancel?'touchcancel':'touchend',[],[point(...moves.at(-1))]);
+    await Promise.all(face.getAnimations().map(animation=>animation.finished.catch(()=>{})));
+    return {open:wrap.hasAttribute('data-open'),dragging:wrap.hasAttribute('data-dragging'),handled,inert:wrap.querySelector('.mail-row-tray').inert};
+  },{moves,delay,cancel,fromTray});
+  const short=await swipe([[-4,1],[-9,3],[-18,5],[-37,9]],{delay:55});
+  expect(short).toMatchObject({open:true,dragging:false,inert:false,handled:[false,true,true,true]});
+  const actionBoxes=await row.locator('.mail-row-tray button').evaluateAll(buttons=>buttons.map(button=>{
+    const {width,height,x,y}=button.getBoundingClientRect(),css=getComputedStyle(button);
+    return {width,height,x,y,radius:css.borderRadius,background:css.backgroundColor,danger:button.hasAttribute('data-danger')};
+  }));
+  expect(actionBoxes).toHaveLength(3);
+  expect(actionBoxes.every(b=>b.width>=44&&b.height>=44&&b.radius===actionBoxes[0].radius&&b.y===actionBoxes[0].y)).toBe(true);
+  expect(actionBoxes[0].background).toBe(actionBoxes[1].background);
+  expect(actionBoxes[2].background).not.toBe(actionBoxes[0].background);
+  expect(actionBoxes[2].danger).toBe(true);
+  await info.attach('open-swipe-row',{body:await row.screenshot(),contentType:'image/png'});
+  const close=await swipe([[9,0],[35,2]],{fromTray:true});expect(close.open).toBe(false);
+  const flick=await swipe([[-10,1],[-23,2]]);expect(flick.open).toBe(true);
+  await swipe([[12,1],[44,2]],{fromTray:true});
+  const reverseShort=await swipe([[-10,0],[-40,2],[-5,2]]);expect(reverseShort.open).toBe(false);
+  const vertical=await swipe([[-2,-8],[-8,-21],[-14,-44]]);expect(vertical.handled).toEqual([false,false,false]);expect(vertical.open).toBe(false);
+  const cancelled=await swipe([[-10,0],[-38,3]],{cancel:true});expect(cancelled).toMatchObject({open:false,dragging:false,inert:true});
   const command=async (name,expected=name)=>{await page.locator(`[data-test="${name}"]`).click();await expect(page.locator('#result')).toHaveAttribute('data-command',expected);return JSON.parse(await page.locator('#result').textContent()).latest};
   const reverse=await command('swipe-cycle','cycle-closed-settled');expect(reverse.openRows).toBe(0);expect(reverse.reading).toBe(false);
   const pair=await command('two-sequential','two-sequential-drag');expect(pair.selecting).toBe(true);expect(pair.selected.length).toBeGreaterThan(1);
   const end=await command('release');expect(end.reading).toBe(false);expect(end.pressed).toBe(0);
-  await evidence(info,{method:'synthetic-source-events',reverse,pair,end});
+  await f.locator('[data-mail-select-toggle]').click();
+  await expect(f.locator('#app')).not.toHaveAttribute('data-mail-selecting');
+  let nativeFlick=false;
+  if(info.project.name==='chromium'){
+    const input=await page.context().newCDPSession(page);
+    try{
+      const bounds=await row.locator('.mail-open').boundingBox(),x=Math.round(bounds.x+bounds.width*.52),y=Math.round(bounds.y+bounds.height*.5);
+      const dispatch=(type,dx,dy)=>input.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x:x+dx,y:y+dy,id:0}]});
+      await dispatch('touchStart',0,0);await dispatch('touchMove',-9,1);await dispatch('touchMove',-42,3);await dispatch('touchEnd',0,0);
+      await expect(row).toHaveAttribute('data-open');nativeFlick=true;
+      const list=f.locator('.mail-pull-clip'),before=await list.evaluate(n=>n.scrollTop);
+      const second=await f.locator('.mail-open').nth(1).boundingBox(),sx=Math.round(second.x+second.width*.5),sy=Math.round(second.y+24);
+      const scrollTouch=(type,dx,dy)=>input.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x:sx+dx,y:sy+dy,id:0}]});
+      await scrollTouch('touchStart',0,0);
+      for(const [dx,dy] of [[-1,-7],[-4,-18],[-7,-42],[-13,-80]])await scrollTouch('touchMove',dx,dy);
+      await scrollTouch('touchEnd',0,0);
+      await expect.poll(()=>list.evaluate(n=>n.scrollTop)).toBeGreaterThan(before);
+      await expect(f.locator('.mail-action-row[data-open]')).toHaveCount(0);
+    }finally{await input.detach()}
+  }
+  await evidence(info,{method:'source-events-and-Chromium-browser-touch',short,flick,vertical,cancelled,actionBoxes,nativeFlick,reverse,pair,end});
 });
 
 test('draft-save-reopen-and-single-isolated-send',async({page},info)=>{
@@ -94,9 +147,9 @@ test('draft-save-reopen-and-single-isolated-send',async({page},info)=>{
   await form.locator('[name=to]').fill('friend@example.test');await form.locator('[name=subject]').fill(subject);
   await form.locator('[contenteditable=true]').fill('Persist this synthetic body.');
   await control('fail');await f.locator('[data-compose-save]').click();
-  await expect(form.locator('[data-compose-retry]')).toBeVisible();
+  await expect(f.locator('[data-compose-retry]')).toBeVisible();
   await expect(form.locator('[name=subject]')).toHaveValue(subject);
-  await control('normal');await form.locator('[data-compose-retry]').click();
+  await control('normal');await f.locator('[data-compose-retry]').click();
   const drafts=async()=>{const r=await page.request.get('http://127.0.0.1:8793/api/mail-workspace');return (await r.json()).drafts};
   await expect.poll(async()=>(await drafts()).find(d=>d.subject===subject)?.body||'').toContain('Persist this synthetic body.');
   await f.locator('[data-compose-close]').click();await expect(form).not.toBeVisible();
@@ -113,6 +166,59 @@ test('draft-save-reopen-and-single-isolated-send',async({page},info)=>{
   await evidence(info,{method:'browser-form-and-isolated-transport',saveFailurePreservesInput:true,retryPersisted:true,reopened:true,sends:1});
 });
 
+
+
+test('draft-return-waits-for-save-and-retries-in-place',async({page},info)=>{
+  const f=await prepare(page,{port:8793,path:'/journeys'},390);
+  const control=mode=>page.request.post('http://127.0.0.1:8793/__review/control',{data:{group:'draft',mode}});
+  await control('normal');
+  const subject='CI return draft '+info.project.name;
+  await f.evaluate(()=>openMailCompose());
+  const form=f.locator('#mail-compose-form'),body=form.locator('[contenteditable=true]'),back=f.locator('[data-compose-close]');
+  const status=f.locator('.mail-compose-status'),retry=f.locator('[data-compose-retry]');
+  await expect(form).toBeVisible();
+  await form.locator('[name=subject]').fill(subject);
+  await body.fill('Original content before the delayed write.');
+  await control('fail');
+  await back.click();
+  await expect(retry).toHaveText('重试保存并返回');
+  await expect(retry).toBeInViewport();
+  await expect(f.locator('[data-compose-copy]')).toBeHidden();
+  await expect(f.locator('[data-compose-check]')).toBeHidden();
+  await expect(form).toBeVisible();
+  await expect(body).toContainText('Original content');
+  await f.evaluate(()=>pick('sent'));
+  expect(await f.evaluate(()=>state.folder)).toBe('inbox');
+  await control('normal');
+  let release;
+  const gate=new Promise(resolve=>release=resolve);
+  let requested=false;
+  const target=/\/api\/mail-workspace\/drafts\/[^/?]+$/;
+  await page.route(target,async route=>{if(route.request().method()==='PUT'){requested=true;await gate}await route.continue()});
+  try{
+    await retry.click();
+    await expect.poll(()=>requested).toBe(true);
+    await expect(status).toHaveText('正在保存草稿…');
+    await expect(back).toBeDisabled();
+    await body.fill('Latest content typed while saving.');
+    await expect(form).toBeVisible();
+  }finally{release();await page.unroute(target)}
+  await expect(form).not.toBeVisible();
+  const receipt=f.locator('.e-toast-message').filter({hasText:'草稿已保存'});
+  await expect(receipt).toHaveCount(1);
+  const {drafts}=await (await page.request.get('http://127.0.0.1:8793/api/mail-workspace')).json();
+  const draft=drafts.find(d=>d.subject===subject);
+  expect(draft?.body).toContain('Latest content typed while saving.');
+  await f.evaluate(()=>pick('drafts'));
+  await f.locator('.mail-action-row').filter({hasText:subject}).locator('.mail-open').click();
+  await f.locator('[data-workspace-edit]').click();
+  await expect(body).toContainText('Latest content typed while saving.');
+  await expect(back).toBeEnabled();
+  await back.click();
+  await expect(form).not.toBeVisible();
+  await expect(receipt).toHaveCount(1);
+  await evidence(info,{method:'browser-return-and-controlled-save-receipt',retainedOnFailure:true,stayedInScope:true,latestEditSaved:true,noRepeatedConfirmation:true});
+});
 
 test('notification-deep-link-prioritizes-reader',async({page},info)=>{
  let release;const gate=new Promise(resolve=>release=resolve);const requested=[];

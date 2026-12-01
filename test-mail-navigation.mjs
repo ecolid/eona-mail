@@ -153,8 +153,8 @@ test('a completed browser visual transition closes the target list synchronously
 
 
 test('optional return recording cannot interrupt the real history owner and its browser flag',async()=>{
- const vm=await import('node:vm'),calls=[];const source=installMailNavigation.toString().match(/window.addEventListener\('popstate',event=>\{(.+)\},\{capture:true\}\);/)[1];
+ const vm=await import('node:vm'),calls=[];const source=installMailNavigation.toString().match(/window.addEventListener\('popstate',event=>\{([\s\S]+?)\},\{capture:true\}\);/)[1];
  const event={state:{page:'target'},hasUAVisualTransition:true,stopImmediatePropagation(){this.stopped=true}};
- vm.runInNewContext('(event=>{'+source+'})(event)',{event,window:{MailReturnDiagnostic:{navigation(){throw Error('diagnostic-only')}}},nav:{pop(...args){calls.push(args);return true}}});
+ vm.runInNewContext('(event=>{'+source+'})(event)',{event,window:{MailReturnDiagnostic:{navigation(){throw Error('diagnostic-only')}}},nav:{pop(...args){calls.push(args);return true}},document:{body:{classList:{contains:()=>false}}},composePop:0});
  assert.equal(calls.length,1);assert.equal(calls[0][0],event.state);assert.equal(calls[0][2],true);assert.equal(event.stopped,true);
 });
