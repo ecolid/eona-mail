@@ -102,7 +102,7 @@ test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
     }
     if(touchFirst)pointer('pointerup');
     emit(cancel?'touchcancel':'touchend',[],[point(...moves.at(-1))]);
-    await Promise.all(face.getAnimations().map(animation=>animation.finished.catch(()=>{})));
+    await Promise.all(wrap.getAnimations().map(animation=>animation.finished.catch(()=>{})));
     return {open:wrap.hasAttribute('data-open'),dragging:wrap.hasAttribute('data-dragging'),handled,inert:wrap.querySelector('.mail-row-tray').inert,drawer:document.body.classList.contains('sideopen'),drag};
   },{moves,delay,cancel,fromTray,touchFirst,sample});
   const short=await swipe([[-4,1],[-9,3],[-18,5],[-37,9]],{delay:55});

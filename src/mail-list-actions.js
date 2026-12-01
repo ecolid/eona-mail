@@ -156,11 +156,9 @@ export function installMailListActions(){
  };
  const closeRow=()=>{
   rowPainter.cancel();if(!opened)return;
-  opened.querySelector(selector)?.style.removeProperty('--mail-row-x');
+  opened.style.removeProperty('--mail-tray-progress');
   opened.removeAttribute('data-open');
-  const tray=opened.querySelector('.mail-row-tray');
-  tray.style.removeProperty('--mail-tray-progress');
-  tray.inert=true;opened=null;
+  opened.querySelector('.mail-row-tray').inert=true;opened=null;
  };
  const clearFeedback=()=>{for(const n of list.querySelectorAll('[data-mail-pressed]'))n.removeAttribute('data-mail-pressed')};
  const toolbar=document.createElement('div');toolbar.className='mail-selection-toolbar';toolbar.hidden=true;toolbar.setAttribute('aria-label','批量邮件操作');
@@ -240,9 +238,8 @@ export function installMailListActions(){
  };
  const observer=new MutationObserver(records=>{if(records.some(r=>[...r.addedNodes,...r.removedNodes].some(n=>n.nodeType===1&&(n.matches?.(selector+',.mail-workspace-title,.mail-results-bar,.mail-action-row')||n.querySelector?.(selector+',.mail-workspace-title,.mail-results-bar')))))enhance()});observer.observe(list,{childList:true,subtree:true});
  const setOffset=(wrap,x)=>{
-  wrap.querySelector(selector)?.style.setProperty('--mail-row-x',x+'px');
+  wrap.style.setProperty('--mail-tray-progress',String(-x/trayWidths.get(wrap)));
   const tray=wrap.querySelector('.mail-row-tray');
-  tray.style.setProperty('--mail-tray-progress',String(-x/trayWidths.get(wrap)));
   tray.inert=!wrap.hasAttribute('data-open')||wrap.hasAttribute('data-dragging');
  };
  const rowPainter=createMailRowPainter(setOffset);
@@ -265,7 +262,10 @@ export function installMailListActions(){
    const wrap=row.parentElement,limit=wrap.querySelector('.mail-row-tray').offsetWidth;
    const start=Math.min(0,row.getBoundingClientRect().left-wrap.getBoundingClientRect().left);
    const wasOpen=wrap.hasAttribute('data-open')||start<-.5;
-   trayWidths.set(wrap,limit);
+   if(trayWidths.get(wrap)!==limit){
+    trayWidths.set(wrap,limit);
+    wrap.style.setProperty('--mail-row-travel',limit+'px');
+   }
    gesture={row,wrap,pointer:pointerInput.primary(),firstId:p.identifier,selectionOnly:selecting,limit,wasOpen,x:p.clientX,y:p.clientY,lastX:p.clientX,lastAt:performance.now(),velocity:0,start,owned:false};
    // The already-visible row owns this contact before the shell tracks a
    // possible drawer swipe. Native vertical pans can still cancel the row.
@@ -305,7 +305,7 @@ export function installMailListActions(){
    rowPainter.flush();g.row.getBoundingClientRect();
    const keepOpen=mailRowSwipeOpen({position:-g.offset,width:g.limit,velocity}),plan=mailReaderRelease({position:-g.offset,width:g.limit,velocity:-velocity,commit:keepOpen,reduced:matchMedia('(prefers-reduced-motion:reduce)').matches});
    g.wrap.style.setProperty('--mail-row-duration',plan.duration+'ms');g.wrap.style.setProperty('--mail-row-ease',plan.easing);
-   g.wrap.style.setProperty('--mail-row-settle',plan.duration+'ms');g.wrap.removeAttribute('data-dragging');
+   g.wrap.removeAttribute('data-dragging');
    if(keepOpen){g.wrap.setAttribute('data-open','');setOffset(g.wrap,-g.limit);opened=g.wrap}else closeRow();
    return true;
   },
@@ -389,20 +389,21 @@ export const MAIL_LIST_ACTIONS_CSS=`
  --mail-row-surface:var(--e-ui-surface);
  touch-action:pan-y pinch-zoom;position:relative;overflow:hidden;isolation:isolate;
  border-block-end:1px solid var(--e-ui-line);
- background-color:var(--mail-row-surface);transition:background-color 150ms;
+ background-color:var(--mail-row-surface);
+ transition:--mail-tray-progress var(--mail-row-duration,240ms) var(--mail-row-ease,var(--e-ui-ease)),background-color 150ms;
 }
 .mail-action-row:is([data-dragging],[data-open]){--mail-row-surface:color-mix(in srgb,var(--e-ui-ink) 4%,var(--e-ui-surface))}
+.mail-action-row[data-dragging]{transition:background-color 150ms}
 .mail-action-row::after{
  content:"";position:absolute;inset-block:0;inset-inline-start:0;width:16px;z-index:3;
  background:linear-gradient(to right,var(--mail-row-surface),transparent);
  opacity:0;pointer-events:none;transition:opacity 130ms;
 }
 .mail-action-row:is([data-dragging],[data-open])::after{opacity:1}
-@property --mail-row-x{syntax:"<length>";inherits:false;initial-value:0px}
 @property --mail-tray-progress{syntax:"<number>";inherits:true;initial-value:0}
-.mail-action-row>.mail{z-index:2;transform:translate3d(var(--mail-row-x,0px),0,0);transition:transform var(--mail-row-duration,240ms) var(--mail-row-ease,var(--e-ui-ease))}
+.mail-action-row>.mail{z-index:2;transform:translate3d(calc(-1 * var(--mail-row-travel,0px) * var(--mail-tray-progress)),0,0)}
 .mail-action-row[data-dragging]>.mail-row-tray,.mail-action-row[data-open]>.mail-row-tray{visibility:visible;transition-delay:0s}
-.mail-action-row[data-dragging]>.mail{transition:none;will-change:transform}
+.mail-action-row[data-dragging]>.mail{will-change:transform}
 .mail-action-row[data-dragging]>.mail-row-tray{transition:none}
 #app #list .mail-action-row>.mail{background:inherit;border-block-end:0}
 #app #list .mail-action-row>.mail.on{background:var(--e-ui-selected)}
@@ -411,7 +412,7 @@ export const MAIL_LIST_ACTIONS_CSS=`
 @media(hover:hover) and (pointer:fine){html[data-mail-pointer=mouse] .mail-action-row[data-row-hover]:not([data-menu-open])>.mail-row-menu,.mail-row-menu:focus-visible{opacity:1;pointer-events:auto}}
 .mail-action-popover svg,.mail-row-menu svg,.mail-row-tray svg,.mail-selection-toolbar svg,.mail-action-sheet svg{width:18px;height:18px;flex:none}
 .mail-action-row[data-open]>.mail-row-menu,.mail-action-row[data-dragging]>.mail-row-menu{visibility:hidden}
-.mail-row-tray{--mail-tray-inset:16px;visibility:hidden;transition:--mail-tray-progress var(--mail-row-duration,240ms) var(--mail-row-ease,var(--e-ui-ease)),visibility 0s var(--mail-row-settle,240ms);position:absolute;z-index:1;inset:0 0 0 auto;width:max-content;display:flex;align-items:center;padding-inline:6px var(--mail-tray-inset)}
+.mail-row-tray{--mail-tray-inset:16px;visibility:hidden;transition:visibility 0s var(--mail-row-duration,240ms);position:absolute;z-index:1;inset:0 0 0 auto;width:max-content;display:flex;align-items:center;padding-inline:6px var(--mail-tray-inset)}
 #app .mail-row-tray>.e-button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:54px;height:60px;min-height:44px;padding:0;border:0;border-radius:12px;color:var(--e-ui-ink);background:transparent;transform:translateX(calc(var(--mail-slot-distance) * (1 - var(--mail-tray-progress))));font:500 13px/18px var(--e-ui-font)}
 .mail-row-tray>.e-button:nth-last-child(1){--mail-slot-distance:calc(50% + var(--mail-tray-inset))}
 .mail-row-tray>.e-button:nth-last-child(2){--mail-slot-distance:calc(150% + var(--mail-tray-inset))}
