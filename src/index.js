@@ -2699,23 +2699,24 @@ function activateMailPage(){
  while(mailPages.size>24){const old=[...mailPages.keys()].find(k=>k!==surface);mailPages.delete(old)}return entry;
 }
 function reset(){state.alias=null;state.box=null;state.origin=null;state.category=null;state.actionOnly=false;state.starred=false;state.folder='inbox'}
-function pickBox(b){visitMailbox(b);reset();state.box=b;after()}
-function pickOrigin(o){visitMailbox(o);reset();state.origin=o;after()}
-function after(){if(document.body.classList.contains('mail-composing'))return closeMailComposer().then(after);activateMailQueryScope();activateMailPage();updateMailNavigation();if(['routes','settings'].includes(state.folder))clearMailReader();else if(['drafts','contacts','important','subscriptions','sent'].includes(state.folder)){if(state.readerFolder!==state.folder)clearMailReader();else closeMailReader();}else if(state.readerFolder&&state.readerFolder!=='mail')clearMailReader();else prepareMailSelection();state.readerFolder=['drafts','contacts','important','subscriptions','sent'].includes(state.folder)?state.folder:'mail';loadSide();loadList();mailDrawer.close()}
+function navigateMailList(change){const commit=()=>{change();return after()};return document.body.classList.contains('mail-composing')?closeMailComposer().then(ok=>ok&&commit()):commit()}
+function pickBox(b){return navigateMailList(()=>{visitMailbox(b);reset();state.box=b})}
+function pickOrigin(o){return navigateMailList(()=>{visitMailbox(o);reset();state.origin=o})}
+function after(){activateMailQueryScope();activateMailPage();updateMailNavigation();if(['routes','settings'].includes(state.folder))clearMailReader();else if(['drafts','contacts','important','subscriptions','sent'].includes(state.folder)){if(state.readerFolder!==state.folder)clearMailReader();else closeMailReader();}else if(state.readerFolder&&state.readerFolder!=='mail')clearMailReader();else prepareMailSelection();state.readerFolder=['drafts','contacts','important','subscriptions','sent'].includes(state.folder)?state.folder:'mail';loadSide();loadList();mailDrawer.close()}
 function activateMailQueryScope(){const scope=['drafts','contacts','important','subscriptions','sent'].includes(state.folder)?state.folder:'mail';state.queries||={};if(scope!==(state.queryScope||'mail')){state.queries[state.queryScope||'mail']=$('#q').value;state.queryScope=scope;state.q=state.queries[scope]||'';$('#q').value=state.q;clearTimeout(mailSearchTimer)}const label=scope==='subscriptions'?'搜索订阅来源':scope==='drafts'?'搜索草稿':['contacts','important','subscriptions'].includes(scope)?'搜索联系人':scope==='sent'?'搜索已发送':'搜索邮件';$('#q').setAttribute('aria-label',label);$('#q').placeholder=label+'…';$('#q').title=label;}
 function pick(k){
-  reset();state.starred=(k==='starred');state.folder=(k==='starred')?'inbox':k;after();
+  return navigateMailList(()=>{reset();state.starred=k==='starred';state.folder=state.starred?'inbox':k});
 }
-function pickAlias(a){visitMailbox(a);reset();state.alias=a;after()}
-function pickCat(c){const cur=state.category;reset();state.category=(cur===c?null:c);after()}
-function pickAction(){const cur=state.actionOnly;reset();state.actionOnly=!cur;after()}
+function pickAlias(a){return navigateMailList(()=>{visitMailbox(a);reset();state.alias=a})}
+function pickCat(c){return navigateMailList(()=>{const cur=state.category;reset();state.category=cur===c?null:c})}
+function pickAction(){return navigateMailList(()=>{const cur=state.actionOnly;reset();state.actionOnly=!cur})}
 
 // 映射表通过 data 属性和事件委托处理编辑操作。
 function fmtSeen(s){if(!s)return '<span class="dim">从没收到过</span>';const d=new Date(s.replace(' ','T')+'Z');const h=Math.round((Date.now()-d)/36e5);return h<48?(h+' 小时前'):(Math.round(h/24)+' 天前')}
 let mailListIntent=0;
 function invalidateMailSearch(){mailListIntent++;if(state.folder==='routes'||state.folder==='settings')return;$('#list').setAttribute('aria-busy','true');}
 let mailSearchTimer,mailSearchComposing=false,mailRefreshPending=null,mailRefreshFeedback='toast',mailRefreshNotice=null,mailRefreshAttempt=0;
-async function submitMailSearch(){clearTimeout(mailSearchTimer);if(document.body.classList.contains('mail-composing'))await closeMailComposer();const query=$('#q').value.trim();if(query===state.q&&$('#list').getAttribute('aria-busy')!=='true')return;state.q=query;prepareMailSelection();return loadList();}
+async function submitMailSearch(){clearTimeout(mailSearchTimer);if(document.body.classList.contains('mail-composing')&&!await closeMailComposer())return;const query=$('#q').value.trim();if(query===state.q&&$('#list').getAttribute('aria-busy')!=='true')return;state.q=query;prepareMailSelection();return loadList();}
 $('#q').addEventListener('compositionstart',()=>{mailSearchComposing=true;clearTimeout(mailSearchTimer)});
 $('#q').addEventListener('compositionend',()=>{mailSearchComposing=false;clearTimeout(mailSearchTimer);mailSearchTimer=setTimeout(submitMailSearch,150)});
 $('#q').addEventListener('input',()=>{clearTimeout(mailSearchTimer);if(!mailSearchComposing)invalidateMailSearch();mailSearchTimer=setTimeout(submitMailSearch,$('#q').value.trim()?150:0)});

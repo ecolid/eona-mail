@@ -49,6 +49,7 @@ function mailWorkspaceController(){
   important(contact,value,options){importantContacts.set(contact.address.toLowerCase(),contact);return importantWrites.set(contact.address.toLowerCase(),value,this.isImportant(contact.address),options)},
   sourcePreference(key,included,options){return sourceWrites.set(key,included,!!data.sources.find(s=>s.key===key)?.included,options)},
   local(draft){stash(draft);replace(draft)},
+  forgetEmptyDraft(id){unstash(id);if(data.drafts.some(d=>d.id===id&&!d.rev)){data.drafts=data.drafts.filter(d=>d.id!==id||d.rev);emit()}},
   async save(draft){
    stash(draft);
    if(draft.conflict)throw Error('此草稿在其他页面有更新，请另存为新草稿。');
