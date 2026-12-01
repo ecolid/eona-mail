@@ -79,7 +79,7 @@ test('search-first-press-clear-close-and-submit',async({page},info)=>{
 test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
   const f=await prepare(page,{port:8793,path:'/row-actions'});
   const row=f.locator('.mail-action-row').first();
-  const swipe=async (moves,{delay=0,cancel=false,fromTray=false,touchFirst=false}={})=>row.evaluate(async(wrap,{moves,delay,cancel,fromTray,touchFirst})=>{
+  const swipe=async (moves,{delay=0,cancel=false,fromTray=false,touchFirst=false,sample=false}={})=>row.evaluate(async(wrap,{moves,delay,cancel,fromTray,touchFirst,sample})=>{
     const face=wrap.querySelector('.mail'),control=fromTray?wrap.querySelector('.mail-row-tray button'):face.querySelector('.mail-open');
     const rect=control.getBoundingClientRect(),x=Math.max(25,Math.min(rect.left+rect.width*.5,innerWidth-25)),y=rect.top+rect.height/2;
     const point=(dx=0,dy=0)=>({identifier:1,clientX:x+dx,clientY:y+dy});
@@ -91,25 +91,51 @@ test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
     emit('touchstart',[point()]);
     const handled=[];
     for(const [dx,dy] of moves){if(delay)await new Promise(resolve=>setTimeout(resolve,delay));handled.push(emit('touchmove',[point(dx,dy)]))}
+    let drag=null;
+    if(sample){
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      const viewport=wrap.getBoundingClientRect(),edge=face.getBoundingClientRect().right;
+      drag={displacement:viewport.right-edge,icons:[...wrap.querySelectorAll('.mail-quick-icon')].map(icon=>{
+        const box=icon.getBoundingClientRect();
+        return {width:box.width,opacity:Number(getComputedStyle(icon).opacity),within:box.left>=edge-.5&&box.right<=viewport.right+.5};
+      })};
+    }
     if(touchFirst)pointer('pointerup');
     emit(cancel?'touchcancel':'touchend',[],[point(...moves.at(-1))]);
-    await Promise.all(face.getAnimations().map(animation=>animation.finished.catch(()=>{})));
-    return {open:wrap.hasAttribute('data-open'),dragging:wrap.hasAttribute('data-dragging'),handled,inert:wrap.querySelector('.mail-row-tray').inert,drawer:document.body.classList.contains('sideopen')};
-  },{moves,delay,cancel,fromTray,touchFirst});
+    await Promise.all(wrap.getAnimations().map(animation=>animation.finished.catch(()=>{})));
+    return {open:wrap.hasAttribute('data-open'),dragging:wrap.hasAttribute('data-dragging'),handled,inert:wrap.querySelector('.mail-row-tray').inert,drawer:document.body.classList.contains('sideopen'),drag};
+  },{moves,delay,cancel,fromTray,touchFirst,sample});
   const short=await swipe([[-4,1],[-9,3],[-18,5],[-37,9]],{delay:55});
-  expect(short).toMatchObject({open:true,dragging:false,inert:false,handled:[false,true,true,true]});
+  expect(short).toMatchObject({open:false,dragging:false,inert:true,handled:[false,true,true,true]});
+  const deliberate=await swipe([[-15,1],[-65,3],[-112,5]],{sample:true,delay:40});
+  expect(deliberate).toMatchObject({open:true,dragging:false,inert:false});
+  expect(deliberate.drag.displacement).toBeCloseTo(112,0);
+  expect(deliberate.drag.icons).toHaveLength(3);
+  expect(deliberate.drag.icons.every(icon=>icon.opacity>0&&icon.width>0&&icon.within)).toBe(true);
   const actionBoxes=await row.locator('.mail-row-tray button').evaluateAll(buttons=>buttons.map(button=>{
-    const {width,height,x,y}=button.getBoundingClientRect(),css=getComputedStyle(button);
-    return {width,height,x,y,radius:css.borderRadius,background:css.backgroundColor,danger:button.hasAttribute('data-danger')};
+    const {width,height,y}=button.getBoundingClientRect(),icon=button.querySelector('.mail-quick-icon');
+    const glyph=icon.getBoundingClientRect(),css=getComputedStyle(icon);
+    return {width,height,y,glyphWidth:glyph.width,glyphHeight:glyph.height,radius:css.borderRadius,background:css.backgroundColor,color:css.color,
+      name:button.getAttribute('aria-label'),title:button.title,label:button.querySelector('.mail-quick-label').textContent,
+      labelOpacity:Number(getComputedStyle(button.querySelector('.mail-quick-label')).opacity),danger:button.hasAttribute('data-danger')};
   }));
   expect(actionBoxes).toHaveLength(3);
-  expect(actionBoxes.every(b=>b.width>=44&&b.height>=44&&b.radius===actionBoxes[0].radius&&b.y===actionBoxes[0].y)).toBe(true);
-  expect(actionBoxes[0].background).toBe(actionBoxes[1].background);
-  expect(actionBoxes[2].background).not.toBe(actionBoxes[0].background);
+  expect(actionBoxes.every(b=>b.width>=44&&b.height>=44&&b.glyphWidth<b.width&&b.glyphHeight<b.height&&b.radius===actionBoxes[0].radius&&b.y===actionBoxes[0].y)).toBe(true);
+  expect(actionBoxes.every(b=>b.background===actionBoxes[0].background&&b.name&&b.title===b.name&&b.labelOpacity>.98)).toBe(true);
+  expect(actionBoxes.map(button=>button.label)).toEqual(['更多','星标','删除']);
+  expect(actionBoxes[2].color).not.toBe(actionBoxes[0].color);
   expect(actionBoxes[2].danger).toBe(true);
+  const layout=await row.evaluate(wrap=>{
+    const face=wrap.querySelector('.mail'),tray=wrap.querySelector('.mail-row-tray');
+    return {reveal:wrap.getBoundingClientRect().right-face.getBoundingClientRect().right,trayWidth:tray.offsetWidth,
+      trayInset:getComputedStyle(tray).paddingRight,rowBorder:getComputedStyle(wrap).borderBottomWidth,
+      faceBorder:getComputedStyle(face).borderBottomWidth,uniformBackground:getComputedStyle(wrap).backgroundColor===getComputedStyle(face).backgroundColor};
+  });
+  expect(layout.reveal).toBeCloseTo(layout.trayWidth,1);
+  expect(layout).toMatchObject({trayInset:'16px',rowBorder:'1px',faceBorder:'0px',uniformBackground:true});
   await info.attach('open-swipe-row',{body:await row.screenshot(),contentType:'image/png'});
-  const close=await swipe([[9,0],[35,2]],{fromTray:true,touchFirst:true});expect(close).toMatchObject({open:false,drawer:false,inert:true});
-  const flick=await swipe([[-10,1],[-23,2]]);expect(flick.open).toBe(true);
+  const close=await swipe([[9,0],[48,2],[110,2]],{fromTray:true,touchFirst:true});expect(close).toMatchObject({open:false,drawer:false,inert:true});
+  const flick=await swipe([[-10,1],[-65,2]]);expect(flick.open).toBe(true);
   const closeFromFace=await swipe([[9,1],[45,1],[105,2]],{touchFirst:true});
   expect(closeFromFace).toMatchObject({open:false,drawer:false,inert:true});
   const drawer=await swipe([[10,1],[140,2]],{touchFirst:true});expect(drawer.drawer).toBe(true);
@@ -130,7 +156,7 @@ test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
     try{
       const bounds=await row.locator('.mail-open').boundingBox(),x=Math.round(bounds.x+bounds.width*.52),y=Math.round(bounds.y+bounds.height*.5);
       const dispatch=(type,dx,dy)=>input.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x:x+dx,y:y+dy,id:0}]});
-      await dispatch('touchStart',0,0);await dispatch('touchMove',-9,1);await dispatch('touchMove',-42,3);await dispatch('touchEnd',0,0);
+      await dispatch('touchStart',0,0);await dispatch('touchMove',-9,1);await dispatch('touchMove',-112,3);await dispatch('touchEnd',0,0);
       await expect(row).toHaveAttribute('data-open');nativeFlick=true;
       const list=f.locator('.mail-pull-clip'),before=await list.evaluate(n=>n.scrollTop);
       const second=await f.locator('.mail-open').nth(1).boundingBox(),sx=Math.round(second.x+second.width*.5),sy=Math.round(second.y+24);
@@ -142,7 +168,7 @@ test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
       await expect(f.locator('.mail-action-row[data-open]')).toHaveCount(0);
     }finally{await input.detach()}
   }
-  await evidence(info,{method:'source-events-and-Chromium-browser-touch',short,flick,close,closeFromFace,drawer,vertical,cancelled,actionBoxes,nativeFlick,reverse,pair,end});
+  await evidence(info,{method:'source-events-and-Chromium-browser-touch',short,deliberate,layout,flick,close,closeFromFace,drawer,vertical,cancelled,actionBoxes,nativeFlick,reverse,pair,end});
 });
 
 test('draft-save-reopen-and-single-isolated-send',async({page},info)=>{
