@@ -37,7 +37,7 @@ export function mailContactTrigger(part,field,esc,I) {
 
 export function mailContactOptions() {
  return {ui:EonaUI,esc,icons:{mail:I.mail,star:I.star,search:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>'},compose:contact=>openMailCompose(contact),search:async(field,value)=>{
-  try{if(document.body.classList.contains('mail-composing'))await closeMailComposer();if(['drafts','contacts','important','subscriptions'].includes(state.folder))pick('inbox');const input=document.getElementById('q');input.value=mailPersonSearch(input.value,field,value,parseMailQuery);input.dispatchEvent(new Event('input',{bubbles:true}));submitMailSearch();if(matchMedia('(max-width:860px)').matches)returnToMailList();mailSearch?.open();input.focus()}catch(error){mailToast(error.message,{tone:'error'})}
+  try{if(document.body.classList.contains('mail-composing')&&!await closeMailComposer())return;if(['drafts','contacts','important','subscriptions'].includes(state.folder))pick('inbox');const input=document.getElementById('q');input.value=mailPersonSearch(input.value,field,value,parseMailQuery);input.dispatchEvent(new Event('input',{bubbles:true}));submitMailSearch();if(matchMedia('(max-width:860px)').matches)returnToMailList();mailSearch?.open();input.focus()}catch(error){mailToast(error.message,{tone:'error'})}
  }};
 }
 

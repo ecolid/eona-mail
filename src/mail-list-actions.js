@@ -95,6 +95,16 @@ export function bindMailRowPointerInput({list,readGesture,move,cancel,window:win
  for(const type of ['pointerup','pointercancel'])list.addEventListener(type,release,{passive:true,signal:abort.signal});
  return {primary:()=>primary,reset(){contacts.clear();primary=undefined},dispose(){abort.abort();contacts.clear();primary=undefined}};
 }
+export function mailRowSwipeIntent(dx,dy,canClose){
+ const x=Math.abs(dx),y=Math.abs(dy);
+ if(y>=8&&y>x*1.12)return 'native';
+ if(x<8||x<y*1.25)return '';
+ return dx<0||canClose?'row':'native';
+}
+export function mailRowSwipeOpen({dx,wasOpen,velocity}){
+ if(wasOpen)return dx<28&&!(dx>=20&&velocity>=.45);
+ return dx<=-34||dx<=-20&&velocity<=-.45;
+}
 // Keep the latest position per paint; cancellation invalidates queued callbacks.
 export function createMailRowPainter(write,win=window){
  let pending=null,frame=0,epoch=0;
@@ -119,7 +129,7 @@ export function mailQuoteDraft(messages,{reply=false,batch=false}={}){
  return {address:reply?first.address:'',subject:heading.slice(0,300),document,attachments};
 }
 
-export function mailListActionsBrowserScript(){return [bindMailRowPointerInput,createMailRowPainter,bindMailListSurface,mailRangeSelection,mailTwoFingerIntent,mailRemoveRows,mailReconcileList,mailAnimateListCommit,mailItemActions,mailBatchActions,mailActionBackdrop,mailQuoteDraft,installMailListActions].map(fn=>fn.toString()).join('\n');}
+export function mailListActionsBrowserScript(){return [bindMailRowPointerInput,mailRowSwipeIntent,mailRowSwipeOpen,createMailRowPainter,bindMailListSurface,mailRangeSelection,mailTwoFingerIntent,mailRemoveRows,mailReconcileList,mailAnimateListCommit,mailItemActions,mailBatchActions,mailActionBackdrop,mailQuoteDraft,installMailListActions].map(fn=>fn.toString()).join('\n');}
 export function installMailListActions(){
  const list=document.getElementById('list'),root=document.getElementById('app');
  const selector='.mail[data-mail-id],.mail[data-sent-open],.mail[data-draft-open],.mail[data-directory-open]';
@@ -205,14 +215,14 @@ export function installMailListActions(){
    const check=button('','','select-row');check.className='mail-row-check';check.setAttribute('role','checkbox');check.innerHTML='<span aria-hidden="true">'+(EonaUI.icon('check')||'')+'</span>';check.hidden=true;wrap.append(check);
    const menu=button('更多操作','more','more');menu.className='mail-row-menu';menu.innerHTML=I.more;menu.setAttribute('aria-label','更多操作');menu.setAttribute('aria-haspopup','menu');wrap.append(menu);
    const tray=document.createElement('div');tray.className='mail-row-tray';tray.setAttribute('aria-label','快捷操作');tray.inert=true;
-   const moreQuick=button('更多','more','more');paintQuick(moreQuick,{key:'more',icon:'more',label:'更多'});tray.append(moreQuick);const quick=actions(item).filter(a=>item.kind==='received'?['star','unstar','trash','restore'].includes(a.key):item.kind==='draft'?a.key==='edit':item.kind==='sent'?a.key==='forward':['important','source'].includes(a.key));for(const action of quick.slice(0,2)){const control=button(action.label,action.icon,action.key,action.danger);paintQuick(control,action);tray.append(control)}wrap.dataset.trayWidth=String(tray.children.length*64+(tray.children.length-1)*8+24);wrap.style.setProperty('--mail-tray-width',wrap.dataset.trayWidth+'px');wrap.append(tray);
+   const moreQuick=button('更多','more','more');paintQuick(moreQuick,{key:'more',icon:'more',label:'更多'});tray.append(moreQuick);const quick=actions(item).filter(a=>item.kind==='received'?['star','unstar','trash','restore'].includes(a.key):item.kind==='draft'?a.key==='edit':item.kind==='sent'?a.key==='forward':['important','source'].includes(a.key));for(const action of quick.slice(0,2)){const control=button(action.label,action.icon,action.key,action.danger);paintQuick(control,action);tray.append(control)}wrap.dataset.trayWidth=String(tray.children.length*55+(tray.children.length-1)*6+16);wrap.style.setProperty('--mail-tray-width',wrap.dataset.trayWidth+'px');wrap.append(tray);
   }
   const head=list.querySelector('.mail-workspace-title,.mail-results-bar');if(head&&!head.closest('.mail-page-skeleton')&&!head.querySelector('[data-mail-select-toggle]')){const toggle=button('选择','','toggle');toggle.dataset.mailSelectToggle='';toggle.onclick=()=>selecting?exitSelection():startSelection();head.append(toggle)}
   if(head&&!head.closest('.mail-page-skeleton')&&top.parentElement!==list)list.append(top);
   if(selecting){const available=new Set(actual.map(r=>identity(r).id));for(const id of selected)if(!available.has(id))selected.delete(id)}paintSelection();
  };
  const observer=new MutationObserver(records=>{if(records.some(r=>[...r.addedNodes,...r.removedNodes].some(n=>n.nodeType===1&&(n.matches?.(selector+',.mail-workspace-title,.mail-results-bar,.mail-action-row')||n.querySelector?.(selector+',.mail-workspace-title,.mail-results-bar')))))enhance()});observer.observe(list,{childList:true,subtree:true});
- const setOffset=(wrap,x)=>{wrap.querySelector(selector)?.style.setProperty('--mail-row-x',x+'px');wrap.querySelector('.mail-row-tray').inert=x>-25};
+ const setOffset=(wrap,x)=>{wrap.querySelector(selector)?.style.setProperty('--mail-row-x',x+'px');wrap.querySelector('.mail-row-tray').inert=!wrap.hasAttribute('data-open')||wrap.hasAttribute('data-dragging')};
  const rowPainter=createMailRowPainter(setOffset);
  const cancel=()=>{rowPainter.cancel();const consumed=!!(gesture?.owned||gesture?.reserved);if(gesture?.two&&gesture.owned){selected.clear();for(const id of gesture.base)selected.add(id);selecting=gesture.wasSelecting;paintSelection()}gesture=null;range=null;contactStart=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;if(opened?.hasAttribute('data-dragging')){opened.removeAttribute('data-dragging');closeRow()}clearFeedback();return consumed};
  // Check controls are siblings of the row; both surfaces resolve one identity.
@@ -229,17 +239,39 @@ export function installMailListActions(){
    // available. Admit the pair here; only a move proves native ownership.
    if(points.length===2){if(previousContact&&Math.abs(mailListScrollElement(list).scrollTop-previousContact.top)>1){event.mailGestureDecision='native-scroll';return false;}const first=points.find(p=>firstId!==undefined&&p.identifier===firstId)||points[0],anchor=rows().find(r=>identity(r).id===previousContact?.anchor)||rowAt(first.clientX,first.clientY);if(!anchor||identity(anchor)?.kind!==item.kind||points.some(p=>identity(rowAt(p.clientX,p.clientY))?.kind!==item.kind)){event.mailGestureDecision='outside-pair-scope';return false;}const id=identity(anchor).id;gesture={two:true,firstId:first.identifier,start:points.map(p=>({identifier:p.identifier,clientX:p.clientX,clientY:p.clientY})),anchor:id,last:id,base:new Set(selected),wasSelecting:selecting,owned:false,reserved:false};event.mailGestureDecision='pair-pending';return true}
    if(points.length!==1||event.target.closest('.mail-row-menu,[data-copy]')||!selecting&&event.target.closest('.mail-row-check'))return false;
-   const p=points[0],width=document.documentElement.clientWidth;if(p.clientX<20||p.clientX>width-20)return false;gesture={row,wrap:row.parentElement,pointer:pointerInput.primary(),firstId:p.identifier,selectionOnly:selecting,limit:rowLimit(row.parentElement),x:p.clientX,y:p.clientY,lastX:p.clientX,lastAt:performance.now(),velocity:0,start:Math.min(0,row.getBoundingClientRect().left-row.parentElement.getBoundingClientRect().left),owned:false};return false;
+   const p=points[0],width=document.documentElement.clientWidth;if(p.clientX<20||p.clientX>width-20)return false;gesture={row,wrap:row.parentElement,pointer:pointerInput.primary(),firstId:p.identifier,selectionOnly:selecting,limit:rowLimit(row.parentElement),wasOpen:row.parentElement.hasAttribute('data-open'),x:p.clientX,y:p.clientY,lastX:p.clientX,lastAt:performance.now(),velocity:0,start:Math.min(0,row.getBoundingClientRect().left-row.parentElement.getBoundingClientRect().left),owned:false};return false;
   },
   move(event){
    const g=gesture;if(!g)return false;
    // Waiting for 16px before cancelling lets iOS own the first small pan.
    if(g.two){if(event.touches.length!==2){cancel();return false}const points=[...event.touches],intent=mailTwoFingerIntent(g.owned?g.previous:g.start,points,g.owned);event.mailGestureDecision='pair-'+(intent||'pending');if(g.owned)g.previous=points.map(p=>({identifier:p.identifier,clientX:p.clientX,clientY:p.clientY}));if(intent==='native')return false;if(intent==='hold'){cancelAnimationFrame(scrollFrame);scrollFrame=0;if(event.cancelable)event.preventDefault();clearFeedback();return true}if(intent==='cancel'){const owned=cancel();if(owned&&event.cancelable)event.preventDefault();return owned}if(!event.cancelable){event.mailGestureDecision='pair-native-locked';cancel();return false}event.preventDefault();g.reserved=true;clearFeedback();if(!g.owned&&!intent)return true;if(!g.owned){g.owned=true;g.previous=points.map(p=>({identifier:p.identifier,clientX:p.clientX,clientY:p.clientY}));closeRow();selecting=true}clearFeedback();const p=points;range={x:(p[0].clientX+p[1].clientX)/2,y:(p[0].clientY+p[1].clientY)/2};cancelAnimationFrame(scrollFrame);updateRange();return true}
    if(g.selectionOnly)return false;if(g.pointer!==undefined&&!event.mailPointer)return !!g.owned;if(event.touches.length!==1){cancel();return false}const p=event.touches[0],dx=p.clientX-g.x,dy=p.clientY-g.y;
-   if(!g.owned){if(Math.max(Math.abs(dx),Math.abs(dy))<16)return false;if(Math.abs(dy)>Math.abs(dx)/1.6||dx>0&&!g.start){gesture=null;closeRow();return false}if(!event.cancelable){cancel();return false}closeRow();opened=g.wrap;g.owned=true;g.wrap.setAttribute('data-dragging','');clearFeedback()}
+   if(!g.owned){
+    const intent=mailRowSwipeIntent(dx,dy,g.start<0);
+    if(!intent)return false;
+    if(intent==='native'){gesture=null;closeRow();return false}
+    if(!event.cancelable){cancel();return false}
+    if(opened!==g.wrap)closeRow();opened=g.wrap;g.owned=true;g.wrap.setAttribute('data-dragging','');clearFeedback();
+   }
    event.preventDefault();const now=performance.now(),elapsed=Math.max(1,now-g.lastAt);if(p.clientX!==g.lastX)g.velocity=Math.max(-3.5,Math.min(3.5,(p.clientX-g.lastX)/elapsed));g.lastX=p.clientX;g.lastAt=now;const limit=g.limit;g.offset=Math.max(-limit,Math.min(0,g.start+dx));g.dx=dx;rowPainter.queue(g.wrap,g.offset);return true;
   },
-  end(event){const g=gesture,wasMulti=multiContact;multiContact=false;if(!event.touches.length)contactStart=null;if(!g)return wasMulti?'suppress-click':false;gesture=null;range=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;if(!g.owned)return wasMulti?'suppress-click':false;event.preventDefault();clearFeedback();if(g.two){paintSelection();return true}const final=event.changedTouches?.[0];if(final){g.dx=final.clientX-g.x;g.offset=Math.max(-g.limit,Math.min(0,g.start+g.dx));rowPainter.queue(g.wrap,g.offset)}rowPainter.flush();g.row.getBoundingClientRect();const keepOpen=g.start<0?g.dx<32:g.offset<=-56,velocity=performance.now()-g.lastAt<100?-g.velocity:0,plan=mailReaderRelease({position:-g.offset,width:g.limit,velocity,commit:keepOpen,reduced:matchMedia('(prefers-reduced-motion:reduce)').matches});g.row.style.setProperty('--mail-row-duration',plan.duration+'ms');g.row.style.setProperty('--mail-row-ease',plan.easing);g.wrap.style.setProperty('--mail-row-settle',plan.duration+'ms');g.wrap.removeAttribute('data-dragging');if(keepOpen){g.wrap.setAttribute('data-open','');setOffset(g.wrap,-g.limit);opened=g.wrap}else closeRow();return true},
+  end(event){
+   const g=gesture,wasMulti=multiContact;multiContact=false;if(!event.touches.length)contactStart=null;
+   if(!g)return wasMulti?'suppress-click':false;
+   gesture=null;range=null;cancelAnimationFrame(scrollFrame);scrollFrame=0;
+   if(!g.owned)return wasMulti?'suppress-click':false;
+   if(event.cancelable)event.preventDefault();clearFeedback();if(g.two){paintSelection();return true}
+   const final=event.changedTouches?.[0],age=performance.now()-g.lastAt;
+   let velocity=age<85?g.velocity:0;
+   if(final){if(final.clientX!==g.lastX)velocity=Math.max(-3.5,Math.min(3.5,(final.clientX-g.lastX)/Math.max(1,age)));
+    g.dx=final.clientX-g.x;g.offset=Math.max(-g.limit,Math.min(0,g.start+g.dx));rowPainter.queue(g.wrap,g.offset)}
+   rowPainter.flush();g.row.getBoundingClientRect();
+   const keepOpen=mailRowSwipeOpen({dx:g.dx,wasOpen:g.wasOpen,velocity}),plan=mailReaderRelease({position:-g.offset,width:g.limit,velocity:-velocity,commit:keepOpen,reduced:matchMedia('(prefers-reduced-motion:reduce)').matches});
+   g.row.style.setProperty('--mail-row-duration',plan.duration+'ms');g.row.style.setProperty('--mail-row-ease',plan.easing);
+   g.wrap.style.setProperty('--mail-row-settle',plan.duration+'ms');g.wrap.removeAttribute('data-dragging');
+   if(keepOpen){g.wrap.setAttribute('data-open','');setOffset(g.wrap,-g.limit);opened=g.wrap}else closeRow();
+   return true;
+  },
   cancel(){pointerInput.reset();return cancel()},
  };
  document.addEventListener('click',event=>{const more=event.target.closest('[data-mail-more]');if(!more||!state.cur)return;event.preventDefault();event.stopImmediatePropagation();showMore(rows().find(r=>r.dataset.mailId===String(state.cur)),more,{kind:'received',id:String(state.cur)})},true);
@@ -318,8 +350,7 @@ export function installMailListActions(){
 export const MAIL_LIST_ACTIONS_CSS=`
 .mail-action-row{touch-action:pan-y pinch-zoom;position:relative;overflow:hidden;isolation:isolate;background:var(--e-ui-surface)}
 @property --mail-row-x{syntax:"<length>";inherits:false;initial-value:0px}
-.mail-action-row>.mail{z-index:2;transform:translate3d(var(--mail-row-x,0px),0,0);transition:transform var(--mail-row-duration,240ms) var(--mail-row-ease,cubic-bezier(.16,1,.3,1)),border-radius 180ms; background:var(--e-ui-surface)}
-.mail-action-row[data-open]>.mail,.mail-action-row[data-dragging]>.mail{border-radius:0 16px 16px 0}
+.mail-action-row>.mail{z-index:2;transform:translate3d(var(--mail-row-x,0px),0,0);transition:transform var(--mail-row-duration,240ms) var(--mail-row-ease,var(--e-ui-ease)); background:var(--e-ui-surface)}
 .mail-action-row[data-dragging]>.mail-row-tray,.mail-action-row[data-open]>.mail-row-tray{visibility:visible;transition-delay:0s}
 .mail-action-row[data-dragging]>.mail{transition:none;will-change:transform}
 #app #list .mail-action-row>.mail{background:var(--e-ui-surface)}
@@ -328,12 +359,11 @@ export const MAIL_LIST_ACTIONS_CSS=`
 @media(hover:hover) and (pointer:fine){html[data-mail-pointer=mouse] .mail-action-row[data-row-hover]:not([data-menu-open])>.mail-row-menu,.mail-row-menu:focus-visible{opacity:1;pointer-events:auto}}
 .mail-action-popover svg,.mail-row-menu svg,.mail-row-tray svg,.mail-selection-toolbar svg,.mail-action-sheet svg{width:18px;height:18px;flex:none}
 .mail-action-row[data-open]>.mail-row-menu,.mail-action-row[data-dragging]>.mail-row-menu{visibility:hidden}
-.mail-row-tray{visibility:hidden;transition:visibility 0s var(--mail-row-settle,240ms);position:absolute;z-index:1;inset:0 0 0 auto;width:min(var(--mail-tray-width,232px),62vw);display:flex;align-items:center;gap:8px;padding:12px;box-sizing:border-box;background:var(--e-ui-soft)}
-#app .mail-row-tray>.e-button{display:flex;flex:1;height:76px;min-height:76px;flex-direction:column;gap:6px;justify-content:center;align-items:center;min-width:0;padding:4px 0;border:0;border-radius:12px;white-space:nowrap;font:500 12px/18px var(--e-ui-font);color:var(--e-ui-ink);background:transparent}
-.mail-row-tray .mail-quick-icon{display:flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:14px;background:var(--e-ui-surface);transition:background 140ms,transform 180ms var(--e-ui-ease)}
-#app .mail-row-tray>.e-button[data-danger]{color:var(--e-ui-danger)}
-#app .mail-row-tray>.e-button[data-danger] .mail-quick-icon{background:color-mix(in srgb,var(--e-ui-danger) 10%,var(--e-ui-surface))}
-#app .mail-row-tray>.e-button:active .mail-quick-icon{transform:scale(.94)}
+.mail-row-tray{visibility:hidden;transition:visibility 0s var(--mail-row-settle,240ms);position:absolute;z-index:1;inset:0 0 0 auto;width:min(var(--mail-tray-width,190px),62vw);display:flex;align-items:center;gap:6px;padding:0 8px;box-sizing:border-box;background:var(--e-ui-surface)}
+#app .mail-row-tray>.e-button{display:flex;flex:1;height:48px;min-height:44px;flex-direction:column;gap:2px;justify-content:center;align-items:center;min-width:0;padding:3px 0;border:0;border-radius:10px;white-space:nowrap;font:500 12px/18px var(--e-ui-font);color:var(--e-ui-ink);background:var(--e-ui-soft);transition:transform 140ms var(--e-ui-ease),background 140ms}
+.mail-row-tray .mail-quick-icon{display:flex;align-items:center;justify-content:center}
+#app .mail-row-tray>.e-button[data-danger]{color:var(--e-ui-danger);background:color-mix(in srgb,var(--e-ui-danger) 10%,var(--e-ui-surface))}
+#app .mail-row-tray>.e-button:active{transform:scale(.95)}
 .mail-row-check{position:absolute;left:9px;top:6px;z-index:4;width:44px;height:44px;border:0;background:transparent;color:var(--e-ui-accent);padding:10px;cursor:pointer;opacity:1;transform:scale(1);transition:opacity 140ms,transform 180ms var(--e-ui-ease),display 180ms allow-discrete;animation:mail-check-enter 180ms var(--e-ui-ease)}
 body[data-mail-density=comfortable] .mail-row-check{top:11px}
 .mail-row-check>span{display:flex;width:22px;height:22px;align-items:center;justify-content:center;border:1px solid var(--e-ui-muted);border-radius:50%}
