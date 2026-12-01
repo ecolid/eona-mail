@@ -1728,6 +1728,7 @@
       ],
       "browser": [
         "draft-save-reopen-and-single-isolated-send",
+        "draft-return-waits-for-save-and-retries-in-place",
         "rich-draft-assets-link-save-and-reopen"
       ],
       "unit": [
