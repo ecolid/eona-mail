@@ -16,6 +16,7 @@ function fixture(kind="received"){
   before(n){const p=this.parentElement;n.remove?.();n.parentElement=p;p.children.splice(p.children.indexOf(this),0,n)}
   remove(){if(this.parentElement){const p=this.parentElement;p.children.splice(p.children.indexOf(this),1);this.parentElement=null}}
   get offsetHeight(){return this.getBoundingClientRect().height}
+  get offsetWidth(){return this.classList.contains('mail-row-tray')?this.children.length*54+22:390}
   get isConnected(){return !!this.parentElement||this===body}
   setAttribute(k,v){if(k==='class')this.className=String(v);else if(k.startsWith('data-'))this.dataset[dataKey(k)]=String(v);else this.attributes.set(k,String(v))}
   getAttribute(k){return k==='class'?this.className:k.startsWith('data-')?this.dataset[dataKey(k)]??null:this.attributes.get(k)??null}
@@ -42,7 +43,7 @@ function fixture(kind="received"){
  return {binding:context.binding,p,fire,context,surface:()=>surfaceListeners.forEach(fn=>fn()),selected:()=>list.querySelectorAll('.mail-action-row').filter(n=>n.hasAttribute('data-selected')).map(n=>n.querySelector('.mail').dataset.fixtureIndex),enter:()=>list.querySelector('[data-mail-select-toggle]').onclick(),row:id=>list.querySelectorAll('.mail').find(n=>n.dataset.fixtureIndex===id),locked:()=>nativeLocked};
 }
 test('row release includes the final unpainted coordinate and localizes movement to the row',()=>{
- for(const kind of ['received','sent','draft','contact','source']){const f=fixture(kind),{p}=f,row=f.row('1'),wrap=row.parentElement;let release;f.context.mailReaderRelease=plan=>{release=plan;return mailReaderRelease(plan)};f.fire('start',[p(1,280,140)],{target:row});f.fire('move',[p(1,240,140)],{target:row,modelNative:false});f.fire('end',[],{target:row,changedTouches:[p(1,130,140)]});assert(wrap.hasAttribute('data-open'),kind);assert.equal(wrap.style.values.get('--mail-row-x'),undefined);assert.equal(parseFloat(row.style.values.get('--mail-row-x')),-release.width);assert.equal(release.position,Math.min(150,release.width));assert(parseFloat(row.style.values.get('--mail-row-duration'))<=280)}
+ for(const kind of ['received','sent','draft','contact','source']){const f=fixture(kind),{p}=f,row=f.row('1'),wrap=row.parentElement;let release;f.context.mailReaderRelease=plan=>{release=plan;return mailReaderRelease(plan)};f.fire('start',[p(1,280,140)],{target:row});f.fire('move',[p(1,240,140)],{target:row,modelNative:false});f.fire('end',[],{target:row,changedTouches:[p(1,130,140)]});assert(wrap.hasAttribute('data-open'),kind);assert.equal(wrap.style.values.get('--mail-row-x'),undefined);assert.equal(parseFloat(row.style.values.get('--mail-row-x')),-release.width);assert.equal(wrap.querySelector('.mail-row-tray').style.values.get('--mail-tray-progress'),'1');assert.equal(release.position,Math.min(150,release.width));assert(parseFloat(wrap.style.values.get('--mail-row-duration'))<=280)}
 });
 
 test('sequential fingers reserve the first small move before native scrolling can lock',()=>{
@@ -71,12 +72,12 @@ test('a cancelled undecided pair leaves selection closed, with no partial range'
 test('one finger in selection mode keeps native scrolling and never becomes a row swipe',()=>{
  const f=fixture(),{p}=f;f.enter();f.fire('start',[p(1,31,125)]);assert.equal(f.fire('move',[p(1,31,250)]).prevented,false);assert.deepEqual(f.selected(),[]);assert.equal(f.binding.selecting,true);
 });
-test('a short right swipe closes an already open row, including a start over its quick controls',()=>{
+test('a right swipe closes an already open row, including a start over its quick controls',()=>{
  for(const kind of ['received','sent','draft','contact','source'])for(const surface of ['row','tray']){
   const f=fixture(kind),{p}=f,row=f.row('1'),wrap=row.parentElement;
   f.fire('start',[p(1,240,150)],{target:row});f.fire('move',[p(1,80,150)],{target:row});f.fire('end',[],{target:row});assert(wrap.hasAttribute('data-open'));
   const target=surface==='tray'?wrap.querySelector('.mail-row-tray').children[0]:row;
-  f.fire('start',[p(2,220,150)],{target});assert(f.fire('move',[p(2,290,150)],{target}).prevented);f.fire('end',[],{target});
+  f.fire('start',[p(2,220,150)],{target});assert(f.fire('move',[p(2,330,150)],{target}).prevented);f.fire('end',[],{target});
   assert.equal(wrap.hasAttribute('data-open'),false,surface);assert.equal(wrap.style.values.has('--mail-row-x'),false);assert.equal(wrap.querySelector('.mail-row-tray').inert,true);
  }
 });
