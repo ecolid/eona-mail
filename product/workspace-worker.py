@@ -38,7 +38,12 @@ def run_once(config,credentials,connect=imaplib.IMAP4_SSL,gmail_remote_factory=g
         with (root/'workspace-sync.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             engine=core.Sync(db,root/'objects',config['owner']['id'],accounts);engine.adopt()
-            cooling_accounts={account for account,error,checked_at in db.execute('SELECT account,error,checked_at FROM product_source_status WHERE error=?',(protocol.SOURCE_QUOTA_ERROR,)) if protocol.source_quota_active(error,checked_at,time.time())}
+            cooling_accounts = set()
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='product_source_status'").fetchone():
+                now = time.time()
+                rows = db.execute('SELECT account, checked_at FROM product_source_status WHERE error=?', (protocol.SOURCE_QUOTA_ERROR,))
+                cooling_accounts = {account for account, checked_at in rows
+                                    if protocol.source_quota_active(protocol.SOURCE_QUOTA_ERROR, checked_at, now)}
             for account in accounts:
                 connection=None;imap=account.config['imap'];name=imap['password_env'];password=os.environ.get(name) or credentials.get(name)
                 try:
