@@ -1,4 +1,11 @@
-export function mailSyncNotice(sync,error){if(error)return '同步状态更新失败，已保留当前内容。';if(!sync?.configured)return '';return sync.source_error||sync.accounts?.some(a=>a.state!=='ok')?'原邮箱同步暂未完成，本站内容已保留。':sync.accounts?.length?'':'正在连接原邮箱同步…'}
+export function mailSyncNotice(sync,error){
+ if(error)return '同步状态更新失败，已保留当前内容。';
+ if(!sync?.configured)return '';
+ const accounts=sync.accounts||[],statePending=account=>account.state==='error'&&account.error==='state_operation_pending';
+ if(sync.source_error||accounts.some(account=>account.state!=='ok'&&!statePending(account)))return '部分原邮箱同步暂未完成。';
+ if(accounts.some(statePending))return '部分邮件状态等待原邮箱确认。';
+ return accounts.length?'':'正在连接原邮箱同步…';
+}
 export function mailWorkspaceCount(data,kind,available=true){
  if(!available)return '—';
  if(kind==='inbox')return data.folders.find(x=>x.folder==='inbox')?.count||0;

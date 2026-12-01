@@ -59,7 +59,7 @@ export async function mailWorkspaceRequest(request,env,owner) {
   const respond=entry=>request.headers.get('if-none-match')===entry.etag?new Response(null,{status:304,headers:{etag:entry.etag,'cache-control':'private,no-cache'}}):new Response(entry.body,{headers:{'content-type':'application/json',etag:entry.etag,'cache-control':'private,no-cache'}});
   if(compact&&request.headers.get('cache-control')!=='no-cache'&&token&&cached?.token===token&&Date.now()-cached.at<30000)return respond(cached);
   const drafts=await env.MAILDB.prepare('SELECT * FROM mail_drafts WHERE owner=? ORDER BY updated_at DESC,id').bind(owner).all();
-  const syncDrafts=await env.MAILDB.prepare('SELECT id,base_rev,state,conflict_of FROM mail_sync_drafts WHERE owner=?').bind(owner).all();
+  const syncDrafts=await env.MAILDB.prepare('SELECT id,account,base_rev,state,conflict_of FROM mail_sync_drafts WHERE owner=?').bind(owner).all();
   const syncByID=new Map(syncDrafts.results.map(r=>[r.id,r]));
   const syncAccounts=await env.MAILDB.prepare('SELECT account,state,checked_at,last_success,error FROM mail_sync_status WHERE owner=?').bind(owner).all();
   const contacts=await env.MAILDB.prepare('SELECT address,name,updated_at FROM mail_important_contacts WHERE owner=? ORDER BY name,address').bind(owner).all();
