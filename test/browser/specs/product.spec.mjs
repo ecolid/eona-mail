@@ -79,20 +79,23 @@ test('search-first-press-clear-close-and-submit',async({page},info)=>{
 test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
   const f=await prepare(page,{port:8793,path:'/row-actions'});
   const row=f.locator('.mail-action-row').first();
-  const swipe=async (moves,{delay=0,cancel=false,fromTray=false}={})=>row.evaluate(async(wrap,{moves,delay,cancel,fromTray})=>{
+  const swipe=async (moves,{delay=0,cancel=false,fromTray=false,touchFirst=false}={})=>row.evaluate(async(wrap,{moves,delay,cancel,fromTray,touchFirst})=>{
     const face=wrap.querySelector('.mail'),control=fromTray?wrap.querySelector('.mail-row-tray button'):face.querySelector('.mail-open');
     const rect=control.getBoundingClientRect(),x=Math.max(25,Math.min(rect.left+rect.width*.5,innerWidth-25)),y=rect.top+rect.height/2;
     const point=(dx=0,dy=0)=>({identifier:1,clientX:x+dx,clientY:y+dy});
     const emit=(type,touches,changedTouches=touches)=>{
       const event=new Event(type,{bubbles:true,cancelable:true});Object.defineProperties(event,{touches:{value:touches},changedTouches:{value:changedTouches}});control.dispatchEvent(event);return event.defaultPrevented;
     };
+    const pointer=type=>control.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:12,pointerType:'touch',isPrimary:true,clientX:x,clientY:y}));
+    if(touchFirst)pointer('pointerdown');
     emit('touchstart',[point()]);
     const handled=[];
     for(const [dx,dy] of moves){if(delay)await new Promise(resolve=>setTimeout(resolve,delay));handled.push(emit('touchmove',[point(dx,dy)]))}
+    if(touchFirst)pointer('pointerup');
     emit(cancel?'touchcancel':'touchend',[],[point(...moves.at(-1))]);
     await Promise.all(face.getAnimations().map(animation=>animation.finished.catch(()=>{})));
-    return {open:wrap.hasAttribute('data-open'),dragging:wrap.hasAttribute('data-dragging'),handled,inert:wrap.querySelector('.mail-row-tray').inert};
-  },{moves,delay,cancel,fromTray});
+    return {open:wrap.hasAttribute('data-open'),dragging:wrap.hasAttribute('data-dragging'),handled,inert:wrap.querySelector('.mail-row-tray').inert,drawer:document.body.classList.contains('sideopen')};
+  },{moves,delay,cancel,fromTray,touchFirst});
   const short=await swipe([[-4,1],[-9,3],[-18,5],[-37,9]],{delay:55});
   expect(short).toMatchObject({open:true,dragging:false,inert:false,handled:[false,true,true,true]});
   const actionBoxes=await row.locator('.mail-row-tray button').evaluateAll(buttons=>buttons.map(button=>{
@@ -105,9 +108,13 @@ test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
   expect(actionBoxes[2].background).not.toBe(actionBoxes[0].background);
   expect(actionBoxes[2].danger).toBe(true);
   await info.attach('open-swipe-row',{body:await row.screenshot(),contentType:'image/png'});
-  const close=await swipe([[9,0],[35,2]],{fromTray:true});expect(close.open).toBe(false);
+  const close=await swipe([[9,0],[35,2]],{fromTray:true,touchFirst:true});expect(close).toMatchObject({open:false,drawer:false,inert:true});
   const flick=await swipe([[-10,1],[-23,2]]);expect(flick.open).toBe(true);
-  await swipe([[12,1],[44,2]],{fromTray:true});
+  const closeFromFace=await swipe([[9,1],[45,1],[105,2]],{touchFirst:true});
+  expect(closeFromFace).toMatchObject({open:false,drawer:false,inert:true});
+  const drawer=await swipe([[10,1],[140,2]],{touchFirst:true});expect(drawer.drawer).toBe(true);
+  await f.locator('#mask').click({position:{x:335,y:120},force:true});
+  await expect(f.locator('body')).not.toHaveClass(/sideopen/);
   const reverseShort=await swipe([[-10,0],[-40,2],[-5,2]]);expect(reverseShort.open).toBe(false);
   const vertical=await swipe([[-2,-8],[-8,-21],[-14,-44]]);expect(vertical.handled).toEqual([false,false,false]);expect(vertical.open).toBe(false);
   const cancelled=await swipe([[-10,0],[-38,3]],{cancel:true});expect(cancelled).toMatchObject({open:false,dragging:false,inert:true});
@@ -135,7 +142,7 @@ test('row-swipe-tray-reversal-and-staggered-pair',async({page},info)=>{
       await expect(f.locator('.mail-action-row[data-open]')).toHaveCount(0);
     }finally{await input.detach()}
   }
-  await evidence(info,{method:'source-events-and-Chromium-browser-touch',short,flick,vertical,cancelled,actionBoxes,nativeFlick,reverse,pair,end});
+  await evidence(info,{method:'source-events-and-Chromium-browser-touch',short,flick,close,closeFromFace,drawer,vertical,cancelled,actionBoxes,nativeFlick,reverse,pair,end});
 });
 
 test('draft-save-reopen-and-single-isolated-send',async({page},info)=>{
@@ -218,6 +225,32 @@ test('draft-return-waits-for-save-and-retries-in-place',async({page},info)=>{
   await expect(form).not.toBeVisible();
   await expect(receipt).toHaveCount(1);
   await evidence(info,{method:'browser-return-and-controlled-save-receipt',retainedOnFailure:true,stayedInScope:true,latestEditSaved:true,noRepeatedConfirmation:true});
+});
+
+test('draft-sync-feedback-follows-confirmed-revision',async({page},info)=>{
+  const f=await prepare(page,{port:8793,path:'/journeys'},390);
+  let baseRev=2;
+  const url='**/api/mail-workspace?view=compact';
+  await page.route(url,async route=>{
+    const response=await route.fetch({headers:{...route.request().headers(),'if-none-match':''}}),value=await response.json();
+    const draft=value.drafts.find(d=>d.id==='draft-one');
+    value.sync={configured:true,accounts:[{account:'fixture',state:'error',error:'state_operation_pending'}]};
+    draft.sync={account:'fixture',base_rev:baseRev,state:'synced',conflict_of:''};
+    await route.fulfill({response,json:value,headers:{...response.headers(),etag:'"draft-sync-'+baseRev+'"'}});
+  });
+  await f.evaluate(()=>MailWorkspace.load(true));
+  await f.evaluate(()=>openMailDraft('draft-one'));
+  const status=f.locator('.mail-compose-status');
+  await expect(status).toHaveText('草稿已保存 · 等待原邮箱同步');
+  await expect(status).toHaveAttribute('data-error','false');
+  baseRev=3;
+  await f.evaluate(()=>MailWorkspace.load(true));
+  await expect(status).toHaveText('草稿已保存 · 已同步到原邮箱');
+  await expect(status).toHaveAttribute('data-error','false');
+  await f.locator('[data-compose-close]').click();
+  await f.evaluate(()=>pick('drafts'));
+  await expect(f.locator('#list [data-mail-sync-status]')).toContainText('部分邮件状态等待原邮箱确认');
+  await evidence(info,{method:'existing-workspace-refresh-controlled-source-projection',olderReplyPending:true,currentRevisionConfirmed:true,accountWarningSeparate:true});
 });
 
 test('notification-deep-link-prioritizes-reader',async({page},info)=>{
