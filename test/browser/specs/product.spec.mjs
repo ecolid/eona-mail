@@ -309,6 +309,7 @@ test('unread batch keeps a nearby row and header actions work while scrolling',a
   const scrollPoint=await scroller.boundingBox();
   await page.mouse.move(scrollPoint.x+100,scrollPoint.y+180);
   await page.mouse.wheel(0,800);
+  await expect.poll(()=>scroller.evaluate(n=>n.scrollTop)).toBe(800);
   await filter.tap();
   const panel=f.locator('.mail-list-filter-panel');
   await expect(panel).toBeVisible();
@@ -322,11 +323,17 @@ test('unread batch keeps a nearby row and header actions work while scrolling',a
   expect(geometry.inside).toBe(true);
   await panel.locator('[data-filter-name=read][data-filter-value=unread]').tap();
   await expect(f.locator('#q')).toHaveValue('is:unread');
-  await expect.poll(()=>f.locator('#list .mail:not(.unread)').count()).toBe(0);
+  await expect(f.locator('[data-mail-result-count]')).toBeVisible();
+  await expect(f.locator('#list')).toHaveAttribute('aria-busy','false');
+  await expect(f.locator('#list .mail:not(.unread)')).toHaveCount(0);
   await f.evaluate(()=>EonaUI.dismissPopovers());
   const select=f.locator('[data-mail-select-toggle]');
   await select.tap();
-  await scroller.evaluate(n=>n.scrollTop=1200);
+  await expect(select).toHaveAttribute('aria-pressed','true');
+  const selectionViewport=await scroller.boundingBox();
+  await page.mouse.move(selectionViewport.x+100,selectionViewport.y+180);
+  await page.mouse.wheel(0,1200);
+  await expect.poll(()=>scroller.evaluate(n=>n.scrollTop)).toBeGreaterThan(800);
   const batch=await f.evaluate(()=>{
     const clip=document.querySelector('#mail-list-scroll'),top=clip.getBoundingClientRect().top;
     const rows=[...clip.querySelectorAll('.mail-action-row')];
@@ -346,12 +353,22 @@ test('unread batch keeps a nearby row and header actions work while scrolling',a
   expect(await f.locator('.mail-selection-toolbar button:visible').evaluateAll(
     controls=>controls.every(control=>control.scrollWidth<=control.clientWidth),
   )).toBe(true);
+  // Native checkbox taps can scroll the list. Capture the row the reader
+  // actually sees after selection, immediately before submitting the batch.
+  const anchorID=await scroller.evaluate((clip,selected)=>{
+    const viewport=clip.getBoundingClientRect();
+    return [...clip.querySelectorAll('.mail-action-row')].find(row=>{
+      const rect=row.getBoundingClientRect(),id=row.querySelector('.mail')?.dataset.mailId;
+      return id&&!selected.includes(id)&&rect.height>0&&rect.bottom>viewport.top&&rect.top<viewport.bottom;
+    })?.querySelector('.mail').dataset.mailId;
+  },batch.slice(0,2));
+  expect(anchorID).toBeTruthy();
   const request=page.waitForRequest(r=>r.url().endsWith('/api/emails/read-state')&&r.method()==='POST');
   await f.getByRole('button',{name:'标为已读',exact:true}).tap();
   expect((await request).postDataJSON()).toEqual({ids:batch.slice(0,2).map(Number),read:true});
   for(const id of batch.slice(0,2))await expect(f.locator('[data-mail-id="'+id+'"]')).toHaveCount(0);
   await expect(select).toHaveAttribute('aria-label','选择');
-  const anchor=f.locator('[data-mail-id="'+batch[2]+'"]');
+  const anchor=f.locator('[data-mail-id="'+anchorID+'"]');
   const [position,viewport]=await Promise.all([anchor.boundingBox(),scroller.boundingBox()]);
   expect(Math.abs(position.y-viewport.y)).toBeLessThan(200);
   await expect(top).toBeVisible();
