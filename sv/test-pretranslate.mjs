@@ -137,9 +137,43 @@ test('multilingual, subject-only, and overlong HTML arrive in the same durable q
 
 test('a transient failed mail leaves a retry and the next due mail can finish',()=>fixture(async f=>{
  for(const id of [1,2])await f.db.prepare('INSERT INTO emails(id,subject,text_body) VALUES(?,?,?)').bind(id,'Status update',body).run();
- const translate=(id,s)=>id===2?Promise.reject(Error('translation_unavailable')):cachedInlineTranslation(f.env,id,s,{automatic:true});
+ const deadline=new Date(Date.now()+15*60000).toISOString();
+ const translate=(id,s)=>id===2?Promise.reject(Object.assign(Error('translation_unavailable'),{retryAt:deadline})):cachedInlineTranslation(f.env,id,s,{automatic:true});
  const stats=await pretranslate(f.env,translate);
  assert.equal(stats.translated,1);
  const rows=(await f.db.prepare('SELECT state,error FROM mail_pretranslate_jobs ORDER BY email_id').all()).results;
  assert.deepEqual(rows.map(row=>({...row})),[{state:'done',error:null},{state:'pending',error:'translation_unavailable'}]);
+ assert.equal(await f.db.prepare('SELECT next_try FROM mail_pretranslate_jobs WHERE email_id=2').first('next_try'),deadline.slice(0,19).replace('T',' '));
+}));
+
+test('provider quota refusal creates one shared retry without keeping a reservation',()=>fixture(async f=>{
+ for(const id of [1,2])await f.db.prepare('INSERT INTO emails(id,subject,text_body) VALUES(?,?,?)').bind(id,'Status update',body).run();
+ let runs=0,blocked=true;
+ f.env.TRANSLATION_RECEIPTS={
+  run:async(model,input)=>{
+   runs++;
+   if(blocked)return {state:'rejected',reason:'provider_quota',code:4006,at:Date.now()};
+   return {state:'completed',result:await f.env.AI.run(model,input)};
+  },
+  read:async()=>assert.fail('an immediate rejection leaves no pending receipt'),
+ };
+ const translate=(id,segments)=>cachedInlineTranslation(f.env,id,segments,{automatic:true});
+ const first=await pretranslate(f.env,translate);
+ assert.equal(first.stopped,'translation_provider_quota');assert.equal(runs,1);
+ const day=new Date().toISOString().slice(0,10);
+ const reserved=()=>f.db.prepare('SELECT v FROM backup_state WHERE k=?').bind('translation_reserved:'+day).first('v');
+ assert.equal(Number(await reserved()),0);
+ assert.equal(await f.db.prepare("SELECT count(*) AS n FROM backup_state WHERE k GLOB 'translation_hold:*'").first('n'),0);
+ f.reopen();
+ const second=await pretranslate(f.env,translate);
+ assert.equal(second.stopped,'translation_provider_quota');assert.equal(runs,1);
+ const jobs=(await f.db.prepare('SELECT state,error,next_try FROM mail_pretranslate_jobs ORDER BY email_id').all()).results;
+ assert.equal(jobs[0].next_try,jobs[1].next_try);
+ assert.ok(jobs.every(row=>row.state==='pending'&&row.error==='translation_provider_quota'));
+
+ blocked=false;
+ await f.db.prepare("UPDATE backup_state SET v='0' WHERE k='translation_provider_quota_until'").run();
+ await f.db.prepare("UPDATE mail_pretranslate_jobs SET next_try=''").run();
+ const resumed=await pretranslate(f.env,translate);
+ assert.equal(resumed.translated,2);assert.equal(runs,3);assert.equal(Number(await reserved()),0);
 }));
