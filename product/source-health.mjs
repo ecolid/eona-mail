@@ -2,7 +2,12 @@ import {accountSyncEnabled} from './config.mjs';
 const stamp=clock=>new Date(clock()).toISOString();
 export const SOURCE_KINDS=['inbox','sent','drafts','trash','archive','junk'];
 export async function initializeSourceHealth(db){await db.exec(`CREATE TABLE IF NOT EXISTS product_source_inventory(account TEXT PRIMARY KEY,folders_json TEXT NOT NULL DEFAULT '[]',state TEXT NOT NULL,checked_at TEXT NOT NULL,last_success TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS product_source_audit(account TEXT,folder TEXT,validity TEXT,remote_count INTEGER NOT NULL,proven_count INTEGER NOT NULL,missing_json TEXT NOT NULL,checked_at TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',PRIMARY KEY(account,folder));`);}
+CREATE TABLE IF NOT EXISTS product_source_audit(account TEXT,folder TEXT,validity TEXT,remote_count INTEGER NOT NULL,proven_count INTEGER NOT NULL,missing_json TEXT NOT NULL,checked_at TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',PRIMARY KEY(account,folder));
+CREATE TABLE IF NOT EXISTS product_source_discards(account TEXT NOT NULL,folder TEXT NOT NULL,validity TEXT NOT NULL,uid TEXT NOT NULL,discarded_at TEXT NOT NULL,PRIMARY KEY(account,folder,validity,uid));`);}
+export async function discardedSourceUids(db,account,folder,validity){
+ const rows=(await db.prepare('SELECT uid FROM product_source_discards WHERE account=? AND folder=? AND validity=?').bind(account,folder,validity).all()).results;
+ return new Set(rows.map(row=>row.uid));
+}
 export async function sourceFolders(db,account){
  const configured=account.imap?.folders||[];if(account.imap?.discovery!=='all')return configured;
  const row=await db.prepare('SELECT folders_json FROM product_source_inventory WHERE account=?').bind(account.id).first();
@@ -44,9 +49,11 @@ export async function sourceHealthAPI(path,body,store,config,{clock=Date.now}={}
   if(accountSyncEnabled(config,account)&&['sent','drafts'].includes(folder.kind)){
    const table=folder.kind==='sent'?'mail_sent_sources':'mail_draft_sources';rows=[...rows,...(await store.db.prepare('SELECT uid FROM '+table+' WHERE owner=? AND account=? AND folder IN (?,?) AND validity=?').bind(config.owner.id,account.id,folder.name,body.wire_folder||folder.name,body.validity).all()).results];
   }
-  const known=new Set(rows.map(r=>String(r.uid))),missing=body.uids.filter(uid=>!known.has(uid));
-  await store.db.prepare('INSERT INTO product_source_audit VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,folder) DO UPDATE SET validity=excluded.validity,remote_count=excluded.remote_count,proven_count=excluded.proven_count,missing_json=excluded.missing_json,checked_at=excluded.checked_at,error=excluded.error').bind(account.id,folder.name,body.validity,body.uids.length,body.uids.length-missing.length,JSON.stringify(missing),stamp(clock),'').run();
-  return {missing,remote_count:body.uids.length,archived_count:body.uids.length-missing.length};
+  const discarded=await discardedSourceUids(store.db,account.id,folder.name,body.validity);
+  const retained=body.uids.filter(uid=>!discarded.has(uid));
+  const known=new Set(rows.map(r=>String(r.uid))),missing=retained.filter(uid=>!known.has(uid));
+  await store.db.prepare('INSERT INTO product_source_audit VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,folder) DO UPDATE SET validity=excluded.validity,remote_count=excluded.remote_count,proven_count=excluded.proven_count,missing_json=excluded.missing_json,checked_at=excluded.checked_at,error=excluded.error').bind(account.id,folder.name,body.validity,retained.length,retained.length-missing.length,JSON.stringify(missing),stamp(clock),'').run();
+  return {missing,remote_count:retained.length,archived_count:retained.length-missing.length};
  }
  throw Error('not_found');
 }
