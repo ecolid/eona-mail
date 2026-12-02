@@ -28,7 +28,7 @@ import {mailDownloadBrowserScript} from './mail-download-view.js';
 import {MAIL_READER_PREVIEW_COLUMNS,projectMailRow,projectMailListRow} from './mail-reader-preview.js';
 import {MAIL_READER_CSS} from './mail-reader-style.js';
 import {mailSettingsBrowserScript,mountMailSettings} from './mail-settings-view.js';
-import {MAIL_SETTINGS_CSS} from './mail-settings-style.js';
+import {MAIL_SETTINGS_CSS,MAIL_TRANSPORT_CSS} from './mail-settings-style.js';
 import {mailComposeBrowserScript} from './mail-compose-view.js';
 import {mailWorkspaceRequest} from './mail-workspace-api.js';
 import {mailWorkspaceBrowserScript} from './mail-workspace-view.js';
@@ -1949,6 +1949,11 @@ async function handleFetch(request, env, trustedIdentity = null) {
     return json({ aliases: results });
   }
 
+  if (path === '/api/mail-transport' && request.method === 'GET') {
+    if(readOnly||importOnly)return json({error:'browser_session_required'},403);
+    if(!env.MAIL_TRANSPORT_STATUS)return json({error:'transport_unavailable'},404);
+    return json(await env.MAIL_TRANSPORT_STATUS());
+  }
   if (path === '/api/routes' && request.method === 'GET') {
     const declared = (await env.MAILDB.prepare(
       'SELECT mailbox, hop, alias, role, eona_reads, note, updated_at FROM mailbox_routes ORDER BY mailbox'
@@ -2529,6 +2534,7 @@ body[data-mail-density="comfortable"] #list .mail{padding-block:18px}
 .mail-results-bar [data-mail-result-count]{min-width:0}.mail-results-bar>.e-select{flex:none;width:100px}.mail-results-bar .e-select-trigger{min-height:32px;height:32px;width:100%;border:0;background:transparent;color:var(--sub);font-size:12px;padding:4px 8px;box-shadow:none}.mail-results-bar select{flex:none;border:0;background:transparent;color:var(--sub);font:inherit;width:90px;min-height:32px;padding:4px}
 .mail-other-boxes{margin-top:4px}.mail-other-boxes summary{display:flex;align-items:center;gap:8px;padding:8px 10px;cursor:pointer;color:var(--sub);list-style:none}.mail-other-boxes summary::-webkit-details-marker{display:none}.mail-other-boxes summary .n{margin-left:auto}.mail-other-boxes summary svg{width:14px;height:14px}
 ${MAIL_SETTINGS_CSS}
+${MAIL_TRANSPORT_CSS}
 @media(max-width:860px){#list{width:100%}#list .mail{padding:13px 16px}.mail-reader-content{padding:20px 16px 28px}#vbar>.btn{min-height:44px}#vhead{padding:0 0 16px}#vhead h2{font-size:21px}#vtrans{margin-inline:0}}
 
 .mail-results-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--sub);background:var(--card);overflow-wrap:anywhere}
@@ -2852,7 +2858,16 @@ async function loadList(options={}){
   const anchor=selected_matches&&selected_email&&!page.ids.includes(String(selected_email.id))?'<div data-mail-selection-anchor><div class="mail-anchor-label">当前邮件</div>'+mailRow(selected_email)+'</div>':'';
   const markup=mailResultsBar(emails.length,listMore.done,total)+anchor+(emails.length?emails.map(mailRow).join(''):'<div class="empty">'+(state.q?'未找到相关邮件':state.folder==='sent'?'尚无发送记录':'没有邮件')+'</div>')+
     '<div id="list-tail" class="tail">'+(listMore.done?(emails.length?'— 到底了,共 '+emails.length+' 封 —':''):'往下滚加载更多…')+'</div>';
-  if(entry.markup!==markup){if(!options.fresh&&previousPage.offset>PAGE_SIZE){listMore=previousPage;const changedIDs=JSON.stringify(previousPage.ids)!==JSON.stringify(page.ids);const currentRows=new Map(emails.map(email=>[String(email.id),email]));for(const row of $('#list').querySelectorAll('[data-mail-id]')){const email=currentRows.get(String(row.dataset.mailId));if(email){const nextRow=mailRow(email);if(row.outerHTML!==nextRow)row.outerHTML=nextRow}else row.classList.toggle('on',String(row.dataset.mailId)===String(state.cur))}entry.markup=markup;let notice=$('#list').querySelector('[data-new-results]');if(changedIDs&&!notice){notice=document.createElement('button');notice.className='btn mail-results-bar';notice.setAttribute('data-new-results','');notice.textContent='列表有更新';notice.onclick=()=>loadList({fresh:true});$('#list').prepend(notice)}}else{const scroll=queryChanged?0:mailListScrollElement($('#list')).scrollTop;entry.markup=markup;entry.queryKey=queryKey;entry.page=page;if(options.transition||queryChanged)await mailAnimateListCommit($('#list'),()=>mailReconcileList($('#list'),markup));else mailCommitListContent($('#list'),markup);if(ticket!==mailListIntent)return;mailListScrollElement($('#list')).scrollTop=scroll;entry.markup=markup}}else if(previousPage.offset>page.offset)listMore=previousPage;
+  if(entry.markup!==markup){if(!options.fresh&&previousPage.offset>PAGE_SIZE){listMore=previousPage;const changedIDs=JSON.stringify(previousPage.ids)!==JSON.stringify(page.ids);const currentRows=new Map(emails.map(email=>[String(email.id),email]));for(const row of $('#list').querySelectorAll('[data-mail-id]')){const email=currentRows.get(String(row.dataset.mailId));if(email){const nextRow=mailRow(email);if(row.outerHTML!==nextRow)row.outerHTML=nextRow}else row.classList.toggle('on',String(row.dataset.mailId)===String(state.cur))}entry.markup=markup;let notice=$('#list').querySelector('[data-new-results]');if(changedIDs&&!notice){notice=document.createElement('button');notice.className='btn mail-results-bar';notice.setAttribute('data-new-results','');notice.textContent='列表有更新';notice.onclick=()=>loadList({fresh:true});$('#list').prepend(notice)}}else{
+    const host=$('#list'),scroll=queryChanged?0:mailListScrollElement(host).scrollTop;
+    entry.markup=markup;entry.queryKey=queryKey;entry.page=page;
+    // Set the starting scroll as part of the visible commit. A later reset
+    // would override a wheel or touch gesture made during the transition.
+    if(options.transition||queryChanged)await mailAnimateListCommit(host,()=>mailReconcileList(host,markup),scroll);
+    else{mailCommitListContent(host,markup);mailListScrollElement(host).scrollTop=scroll;}
+    if(ticket!==mailListIntent)return;
+    entry.markup=markup;
+  }}else if(previousPage.offset>page.offset)listMore=previousPage;
   entry.queryKey=queryKey;entry.page=listMore;
   return {ok:true,ids:page.ids,count:emails.length};
 }

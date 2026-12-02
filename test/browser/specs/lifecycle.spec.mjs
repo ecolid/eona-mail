@@ -131,3 +131,24 @@ test('rich-draft-assets-link-save-and-reopen',async({page},info)=>{
   expect(await attachment.text()).toBe('Synthetic attachment only.');
   await evidence(info,{method:'browser-editor-real-upload-isolated-store',subject,linkPreserved:true,imageDecoded:true,attachmentReadback:true});
 });
+
+test('mail transport highlights only received paths and keeps shared receivers distinct',async({page},info)=>{
+  const f=await prepare(page,{port:8793,path:'/journeys'},390,true);
+  await page.route('**/api/mail-transport',request=>request.fulfill({json:{routes:[
+    {mailbox:'first@outlook.example',hop:'bridge@example.test',state:'delivered',receipts:[{via:'imap',endpoint:'bridge@example.test',received_at:'2026-12-02T10:00:00.000Z'}]},
+    {mailbox:'other@outlook.example',hop:'bridge@example.test',state:'unconfirmed',receipts:[]}
+  ]}}));
+  await pick(f,'settings');
+  await f.getByRole('tab',{name:'投递链路'}).click();
+  const panel=f.locator('#mail-settings-panel-transport');
+  await expect(f.locator('#mail-settings-form')).toBeHidden();
+  expect(await panel.evaluate(n=>getComputedStyle(n).overflowY)).toBe('auto');
+  await expect(panel.locator('[data-link-summary]')).toHaveText('1 / 2 已送达');
+  await expect(panel.locator('path.mail-link-wire[data-state=delivered]')).toHaveCount(2);
+  await panel.locator('[data-link-source="other@outlook.example"]').click();
+  await expect(panel.locator('[data-link-detail]')).toContainText('未收到');
+  await expect(panel.locator('path.mail-link-wire[data-state=delivered]')).toHaveCount(0);
+  const fits=await panel.evaluate(n=>n.scrollWidth<=n.clientWidth+1);
+  expect(fits).toBe(true);
+  await evidence(info,{method:'settings-path-receipts',sharedReceiver:true,delivered:1,unknown:1,narrowFits:fits});
+});
