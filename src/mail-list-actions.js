@@ -45,11 +45,11 @@ export function mailReconcileList(host,markup){
  for(const row of next.querySelectorAll('[data-mail-id]')){const old=current.get(row.dataset.mailId);if(!old)continue;old.className=row.className;if(old.innerHTML!==row.innerHTML)old.innerHTML=row.innerHTML;row.replaceWith(old.closest('.mail-action-row')||old)}
  mailCommitListContent(host,[...next.childNodes]);
 }
-export async function mailAnimateListCommit(host,commit){
+export async function mailAnimateListCommit(host,commit,scrollTop=mailListScrollElement(host).scrollTop){
  const motions=host.mailCommitMotions||[];for(const motion of motions)motion.cancel();
  const rows=()=>[...host.querySelectorAll('[data-mail-id]')].map(row=>({id:row.dataset.mailId,node:row.closest('.mail-action-row')||row}));
- const before=new Map(rows().map(({id,node})=>[id,node.getBoundingClientRect().top]));const scroll=mailListScrollElement(host).scrollTop;
- commit();mailListScrollElement(host).scrollTop=scroll;document.dispatchEvent(new Event('mail:list-actions'));
+ const before=new Map(rows().map(({id,node})=>[id,node.getBoundingClientRect().top]));
+ commit();mailListScrollElement(host).scrollTop=scrollTop;document.dispatchEvent(new Event('mail:list-actions'));
  host.mailCommitMotions=[];if(matchMedia('(prefers-reduced-motion:reduce)').matches)return;
  for(const {id,node} of rows()){const rect=node.getBoundingClientRect();if(rect.bottom<0||rect.top>document.documentElement.clientHeight)continue;const previous=before.get(id),delta=previous===undefined?-8:previous-rect.top;if(previous!==undefined&&Math.abs(delta)<.5||!node.animate)continue;
   const motion=node.animate([{transform:'translateY('+delta+'px)',opacity:previous===undefined?0:1},{transform:'translateY(0)',opacity:1}],{duration:240,easing:'cubic-bezier(.16,1,.3,1)'});host.mailCommitMotions.push(motion);
