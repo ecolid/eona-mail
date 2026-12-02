@@ -78,8 +78,11 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
         groups=[(False,uids(client,state['last_uid']+1)[:limit])]
         if state['backfill_cursor']<state['backfill_until']:
             groups.append((True,uids(client,state['backfill_cursor']+1,state['backfill_until'])[:limit]))
-        def known(items):
-            return set(api.call('/internal/product/known-copies',{'account':account['id'],'folder':folder['name'],'validity':validity,'uids':[str(x) for x in items]}).get('uids',[])) if items else set()
+        def handled(items):
+            if not items:
+                return set()
+            result=api.call('/internal/product/known-copies',{'account':account['id'],'folder':folder['name'],'validity':validity,'uids':[str(x) for x in items]})
+            return set(result['uids']).union(result.get('discarded',[]))
         def receive(uid,historical):
             attempted.add(uid)
             try:header,raw=read_original(client,uid,True) if account.get('imap',{}).get('provider')=='gmail' else read_original(client,uid)
@@ -99,9 +102,9 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
             state['gaps']=[g for g in state['gaps'] if not (g['uid']==str(uid) and g['validity']==validity)]
             return True
         for historical,items in groups:
-            proven=known(items)
+            completed=handled(items)
             for uid in items:
-                received=str(uid) in proven or receive(uid,historical)
+                received=str(uid) in completed or receive(uid,historical)
                 state['backfill_cursor' if historical else 'last_uid']=uid
                 if not received:save()  # Gap and scan cursor commit atomically before continuing.
         # A full UID set is cheap; only missing originals are fetched. This also
@@ -112,9 +115,9 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
             if not receive(uid,True):save()
         # New arrivals and historical progress cannot be starved by a broken old UID.
         retry=sorted((g for g in state['gaps'] if g['validity']==validity and g['retry_after']<=time.time()),key=lambda g:g['retry_after'])[:5]
-        proven=known([int(g['uid']) for g in retry])
+        completed=handled([int(g['uid']) for g in retry])
         for gap in retry:
-            if gap['uid'] in proven:state['gaps']=[g for g in state['gaps'] if g is not gap]
+            if gap['uid'] in completed:state['gaps']=[g for g in state['gaps'] if g is not gap]
             else:receive(int(gap['uid']),gap['historical'])
         if state['backfill_cursor']<state['backfill_until'] and not uids(client,state['backfill_cursor']+1,state['backfill_until']):state['backfill_cursor']=state['backfill_until']
         save()

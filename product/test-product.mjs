@@ -165,6 +165,27 @@ test('source gaps survive restart and cannot become healthy before the exact ori
  assert.equal((await request(again,'/internal/product/source-status',{method:'POST',headers,body:{...reset,gaps:[{...gap,retry_after:'later'}]}})).status,400);
 });
 
+test('an explicit discard stops retries and removes only that exact source from coverage',async t=>{
+  const s=await personal(t,{accounts:[account]},{secrets:await secretsForLocal()});
+  const headers={authorization:'Bearer worker-test-token'};
+  const post=(path,body)=>request(s.app,'/internal/product/'+path,{method:'POST',headers,body});
+  const source={account:'one',folder:'INBOX',validity:'42'};
+  const status={...source,last_uid:3,backfill_cursor:3,backfill_until:3,state:'ok'};
+  const gaps=['2','3'].map(uid=>({uid,validity:'42',historical:true,retry_after:0}));
+  await s.app.store.ingest(raw('Archived original'),proof(1));
+  assert.equal((await post('source-status',{...status,gaps})).status,200);
+  await s.app.store.db.prepare('INSERT INTO product_source_discards VALUES(?,?,?,?,?)')
+    .bind(source.account,source.folder,source.validity,'2',new Date().toISOString()).run();
+  assert.deepEqual(await(await post('known-copies',{...source,uids:['1','2','3']})).json(),{uids:['1'],discarded:['2']});
+  assert.deepEqual(await(await post('known-copies',{...source,validity:'43',uids:['2']})).json(),{uids:[]});
+  assert.deepEqual(await(await post('source-coverage',{...source,uids:['1','2','3']})).json(),
+    {missing:['3'],remote_count:2,archived_count:1});
+  assert.equal((await post('source-status',{...status,gaps:[]})).status,409);
+  assert.equal((await post('source-status',{...status,gaps:[gaps[1]]})).status,200);
+  const row=await s.app.store.db.prepare('SELECT gaps_json FROM product_source_status').first();
+  assert.deepEqual(JSON.parse(row.gaps_json),[gaps[1]]);
+});
+
 test('imported sent and draft snapshots retain their attachment bytes and original download',async t=>{
   const s=await personal(t,{accounts:[account]});
   const original=Buffer.from('Message-ID: <attachment@example.test>\r\nFrom: owner@example.test\r\nTo: recipient@example.test\r\nSubject: Attachment snapshot\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="test-boundary"\r\n\r\n--test-boundary\r\nContent-Type: text/plain\r\n\r\nOriginal body\r\n--test-boundary\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="sample.bin"\r\nContent-Transfer-Encoding: base64\r\n\r\nAAECAwQF\r\n--test-boundary--\r\n');

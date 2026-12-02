@@ -1425,6 +1425,10 @@
         },
         {
           "file": "product/test-product.mjs",
+          "name": "an explicit discard stops retries and removes only that exact source from coverage"
+        },
+        {
+          "file": "product/test-product.mjs",
           "name": "imported sent and draft snapshots retain their attachment bytes and original download"
         },
         {
