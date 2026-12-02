@@ -29,6 +29,9 @@ test('two source addresses sharing one receiver retain independent proof without
     assert.equal(routes.find(x=>x.mailbox===first).receipts.length,1);
     assert.equal(routes.find(x=>x.mailbox===second).state,'pending');
     assert.equal(await probes.consume(email(idB),{...input,source:{...proof,uid:'6'}}),true);
+    const actualAlias='provider.forward@example.test';
+    assert.equal(await probes.consume(email(idB),{endpoint:actualAlias,via:'cloudflare'}),true);
+    assert.equal((await probes.status()).routes.find(x=>x.mailbox===second).receipts[0].endpoint,actualAlias);
     assert.deepEqual((await db.prepare('SELECT uid FROM product_source_discards ORDER BY uid').all()).results.map(row=>row.uid),['5','6']);
     assert.equal((await probes.status()).routes.filter(x=>x.state==='delivered').length,2);
   }finally{db.close()}

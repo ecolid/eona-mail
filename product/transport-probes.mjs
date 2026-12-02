@@ -20,7 +20,10 @@ export async function openTransportProbes(db, accounts, clock=Date.now){
       if(!idPattern.test(id))return false;
       const probe=await db.prepare('SELECT sender,destinations FROM mail_transport_probes WHERE id=?').bind(id).first();
       const actual=mailbox(endpoint);
-      if(!probe||mailbox(parsed.from?.address)!==probe.sender||!JSON.parse(probe.destinations).includes(actual))return false;
+      if(!probe||mailbox(parsed.from?.address)!==probe.sender||!actual)return false;
+      // The Cloudflare handler authenticates its incoming endpoint. Automatic
+      // forwarding aliases can differ from the user's logical mailbox route.
+      if(via!=='cloudflare'&&!JSON.parse(probe.destinations).includes(actual))return false;
       const statements=[db.prepare('INSERT OR IGNORE INTO mail_transport_probe_receipts VALUES(?,?,?,?)').bind(id,via,actual,now())];
       if(source)statements.push(db.prepare('INSERT OR IGNORE INTO product_source_discards(account,folder,validity,uid,discarded_at) VALUES(?,?,?,?,?)').bind(source.account,source.folder,source.validity,String(source.uid),now()));
       await db.batch(statements);
