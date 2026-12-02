@@ -135,9 +135,9 @@ test('background pauses before the manual allowance while explicit translation r
  const root=await mkdtemp(join(tmpdir(),'translation-manual-reserve-')),db=new SQLiteD1(join(root,'mail.db'));
  try{
   await db.exec('CREATE TABLE backup_state(k TEXT PRIMARY KEY,v TEXT);CREATE TABLE ai_usage(day TEXT PRIMARY KEY,calls INTEGER,in_tokens INTEGER,out_tokens INTEGER,tr_in_tokens INTEGER,tr_out_tokens INTEGER);');
-  await db.prepare('INSERT INTO backup_state VALUES(?,?)').bind('tag_model_extra:'+new Date().toISOString().slice(0,10),'6000').run();
+  await db.prepare('INSERT INTO backup_state VALUES(?,?)').bind('tag_model_extra:'+new Date().toISOString().slice(0,10),'7100').run();
   let calls=0;const env={MAILDB:db,AI_DAILY_NEURONS:'8000',AI:{run:async(...args)=>{calls++;return mockAI.run(...args);}}};
-  await assert.rejects(cachedInlineTranslation(env,1,['The service is available.'],{automatic:true}),error=>error.message==='translation_budget'&&error.budget.limit===5900);
+  await assert.rejects(cachedInlineTranslation(env,1,['The service is available.'],{automatic:true}),error=>error.message==='translation_budget'&&error.budget.limit===7000);
   assert.equal(calls,0);const translated=await cachedInlineTranslation(env,1,['The service is available.']);assert.equal(translated.translated.length,1);assert.equal(calls,1);
   await db.prepare('UPDATE backup_state SET v=? WHERE k=?').bind('8000','tag_model_extra:'+new Date().toISOString().slice(0,10)).run();
   assert.equal((await cachedInlineTranslation(env,1,['The service is available.'])).cached,true,'existing translations work after budget closes');assert.equal(calls,1);
@@ -164,24 +164,24 @@ async function quotaFixture(run){
 }
 
 test('live Workers AI quota opens the old local freeze and honors the account-wide limit',()=>quotaFixture(async(db,day)=>{
- await db.prepare('INSERT INTO backup_state VALUES(?,?)').bind('tag_model_extra:'+day,'5783').run();
+ await db.prepare('INSERT INTO backup_state VALUES(?,?)').bind('tag_model_extra:'+day,'6900').run();
  const inputs=[];
  let used=5302,verified=true;
  const env={MAILDB:db,AI:mockAI,TRANSLATION_QUOTA:async options=>{
-  inputs.push(options);return {day,used,limit:10000,booked:5500,verified};
+  inputs.push(options);return {day,used,limit:10000,booked:6800,verified};
  }};
  const incoming=['The existing queue can now continue. '.repeat(10)];
  await assert.rejects(cachedInlineTranslation({...env,TRANSLATION_QUOTA:undefined},1,incoming,{automatic:true}),/translation_budget/);
  const first=await cachedInlineTranslation(env,1,incoming,{automatic:true});
  assert.equal(first.translated.length,1);
- assert.ok(inputs[0].booked>=5783);
- used=7890;
+ assert.ok(inputs[0].booked>=6900);
+ used=8990;
  await assert.rejects(cachedInlineTranslation(env,2,['This part requires more than the real remaining balance.'],{automatic:true}),error=>
-  error.message==='translation_budget'&&error.budget.limit===7900&&!!error.budget.retry_at);
+  error.message==='translation_budget'&&error.budget.limit===9000&&!!error.budget.retry_at);
  used=5302;verified=false;
- await db.prepare('UPDATE backup_state SET v=? WHERE k=?').bind('5900','tag_model_extra:'+day).run();
+ await db.prepare('UPDATE backup_state SET v=? WHERE k=?').bind('7000','tag_model_extra:'+day).run();
  await assert.rejects(cachedInlineTranslation(env,3,['A degraded snapshot cannot raise the limit.'],{automatic:true}),error=>
-  error.message==='translation_budget'&&error.budget.limit===5900);
+  error.message==='translation_budget'&&error.budget.limit===7000);
 }));
 
 test('a lost response is settled once from its persisted receipt, and confirmed rejection releases the hold',()=>quotaFixture(async(db,day)=>{
@@ -206,6 +206,92 @@ test('a lost response is settled once from its persisted receipt, and confirmed 
  await assert.rejects(cachedInlineTranslation(env,2,['This request was rejected before inference.']),/translation_unavailable/);
  assert.equal(await pending(),null);assert.equal(await reserved(),0);
  assert.equal(await db.prepare('SELECT calls FROM ai_usage WHERE day=?').bind(day).first('calls'),1);
+}));
+
+test('the same failed batch cannot reserve twice before its receipt deadline',()=>quotaFixture(async(db,day)=>{
+ const requests=[];
+ const env={MAILDB:db,AI:mockAI,TRANSLATION_RECEIPTS:{
+  run:async(_model,_input,id)=>{requests.push(id);return {state:'unknown'};},
+  read:async()=>({state:'unknown'}),
+ }};
+ const source=['The delivery status needs a translation.'];
+ let deadline;
+ await assert.rejects(cachedInlineTranslation(env,1,source,{automatic:true}),error=>{
+  deadline=error.retryAt;
+  return error.message==='translation_unavailable'&&Date.parse(deadline)>Date.now();
+ });
+ await assert.rejects(cachedInlineTranslation(env,1,source),error=>
+  error.message==='translation_result_pending'&&error.retryAt===deadline);
+ assert.equal(requests.length,1);
+ await assert.rejects(cachedInlineTranslation(env,2,source),/translation_unavailable/);
+ assert.equal(requests.length,2);
+ assert.equal(await db.prepare('SELECT count(*) AS n FROM backup_state WHERE k GLOB ?')
+  .bind('translation_hold:'+day+':*').first('n'),2);
+}));
+
+test('expired estimates stop taking quota after a fresh observation and a late receipt settles once',()=>quotaFixture(async(db,day)=>{
+ let reply,missingId,receipt={state:'unknown'},observation=null;
+ const env={MAILDB:db,AI:mockAI,TRANSLATION_QUOTA:async()=>observation,TRANSLATION_RECEIPTS:{
+  run:async(model,input,id)=>{
+   if(!reply){missingId=id;return {state:'unknown'};}
+   if(reply==='unknown')return {state:'unknown'};
+   return {state:'completed',result:await mockAI.run(model,input)};
+  },
+  read:async id=>id===missingId?receipt:{state:'unknown'},
+ }};
+ const source=['This dispatch is still awaiting a receipt.'];
+ const key='translation_reserved:'+day;
+ const reserved=async()=>Number(await db.prepare('SELECT v FROM backup_state WHERE k=?').bind(key).first('v'));
+ const holdKey='translation_hold:'+day+':';
+ await assert.rejects(cachedInlineTranslation(env,1,source),/translation_unavailable/);
+ const estimate=await reserved(),expiredAt=Date.now()-1000;
+ await db.prepare("UPDATE backup_state SET v=json_set(v,'$.expiresAt',?,'$.checkAfter',0) WHERE k=?")
+  .bind(expiredAt,holdKey+missingId).run();
+ await reconcileTranslationReceipts(env);
+ assert.equal(await reserved(),0);
+ assert.ok(await db.prepare('SELECT k FROM backup_state WHERE k=?').bind(holdKey+missingId).first());
+
+ env.AI_DAILY_NEURONS=String(estimate+1);
+ reply='complete';
+ await assert.rejects(cachedInlineTranslation(env,1,source),/translation_budget/);
+ observation={day,limit:estimate+1,used:0,booked:0,verified:true,at:new Date(expiredAt-1).toISOString()};
+ await assert.rejects(cachedInlineTranslation(env,1,source),/translation_budget/);
+ observation={...observation,at:new Date().toISOString()};
+ assert.equal((await cachedInlineTranslation(env,1,source)).translated.length,1);
+ assert.equal((await cachedInlineTranslation(env,1,source)).cached,true);
+
+ observation={...observation,limit:10000};
+ reply='unknown';
+ await assert.rejects(cachedInlineTranslation(env,2,source),/translation_unavailable/);
+ const activeEstimate=await reserved();
+ assert.ok(activeEstimate>0);
+ receipt={state:'completed',usage:{input:31,output:42}};
+ await db.prepare("UPDATE backup_state SET v=json_set(v,'$.checkAfter',0) WHERE k=?").bind(holdKey+missingId).run();
+ await reconcileTranslationReceipts(env);
+ await reconcileTranslationReceipts(env);
+ assert.equal(await reserved(),activeEstimate);
+ assert.equal(await db.prepare('SELECT k FROM backup_state WHERE k=?').bind(holdKey+missingId).first(),null);
+ assert.equal(await db.prepare('SELECT calls FROM ai_usage WHERE day=?').bind(day).first('calls'),2);
+}));
+
+test('reservation expiration is independent of the receipt polling limit and migrates legacy holds once',()=>quotaFixture(async(db,day)=>{
+ const key='translation_reserved:'+day,prefix='translation_hold:'+day+':';
+ await db.prepare('INSERT INTO backup_state VALUES(?,?)').bind(key,'350').run();
+ const upsert=db.prepare('INSERT INTO backup_state VALUES(?,?)');
+ const now=Date.now();
+ for(let i=0;i<7;i++){
+  const id=prefix+i;
+  await upsert.bind(id,JSON.stringify({day,key:id,reserve:50,checkAfter:now+60000,...(i<6?{expiresAt:now-1}:{})})).run();
+ }
+ const env={MAILDB:db,TRANSLATION_RECEIPTS:{read:async()=>assert.fail('premature receipt polling')}};
+ await reconcileTranslationReceipts(env);
+ const keys=()=>db.prepare('SELECT v FROM backup_state WHERE k GLOB ? ORDER BY k').bind(prefix+'*').all();
+ const first=(await keys()).results.map(row=>JSON.parse(row.v));
+ assert.equal(first.filter(row=>row.releasedAt).length,6);
+ assert.ok(first[6].expiresAt>now);
+ await reconcileTranslationReceipts(env);
+ assert.deepEqual((await keys()).results.map(row=>JSON.parse(row.v)),first);
+ assert.equal(Number(await db.prepare('SELECT v FROM backup_state WHERE k=?').bind(key).first('v')),50);
 }));
 
 test('non-Latin prose is sent to the translator, and a copied Korean result is repaired',async()=>{

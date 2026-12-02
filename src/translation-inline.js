@@ -74,9 +74,10 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
   // Read-only context contributes input tokens, never translated output.
   const maxTokens=Math.min(7000,Math.ceil(outputSize*1.3)+Math.max(96,items.length*16));
   const reserve=Math.ceil(((size*1.2+900)*26668+maxTokens*204805)/1e6);
+  const requestHash=await inlineSourceHash([repair?'repair':'translate',...items.map(item=>item.text)]);
   let result,last;
   for(const name of candidates){
-   try{if(!await gate(reserve,name))throw Error('translation_budget');}
+   try{if(!await gate(reserve,name,requestHash))throw Error('translation_budget');}
    catch(error){
     if(error.message==='translation_budget'&&!last)error.canSplitBatch=true;
     throw error;

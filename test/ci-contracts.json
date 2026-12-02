@@ -55,6 +55,34 @@
       "python": []
     },
     {
+      "id": "translation-hold-deadline",
+      "trigger": "reusable",
+      "contract": "翻译占位有截止时间，同一批失败请求不重复购入，实际额度按可信快照及逐笔回执核算",
+      "evidence": [
+        "wiki:03-incidents/pending-judgments/MAIL-PRETRANSLATION-BUDGET-2026-12-02.md"
+      ],
+      "browser": [],
+      "unit": [
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "the same failed batch cannot reserve twice before its receipt deadline"
+        },
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "expired estimates stop taking quota after a fresh observation and a late receipt settles once"
+        },
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "reservation expiration is independent of the receipt polling limit and migrates legacy holds once"
+        },
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "live Workers AI quota opens the old local freeze and honors the account-wide limit"
+        }
+      ],
+      "python": []
+    },
+    {
       "id": "query-continuity",
       "trigger": "reusable",
       "contract": "实时条件、清空、旧响应、分页和空结果；保留面板与滚动节点",

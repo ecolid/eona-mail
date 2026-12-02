@@ -88,9 +88,9 @@ export async function pretranslate(env,translate,{limit=2,scan=100,timeBudgetMs=
   }catch(e){
    const error=/^translation_[a-z_]+$/.test(e.message)?e.message:'translation_unavailable';
    const isBudget=error==='translation_budget';
-   const wait=isBudget?"COALESCE(datetime(?),date('now','+1 day'))":"datetime('now','+5 minutes')";
-   const args=isBudget?[e.budget?.retry_at||null]:[];
-   await db.prepare("UPDATE mail_pretranslate_jobs SET state='pending',attempts=attempts+1,error=?,next_try="+wait+",updated_at=datetime('now') WHERE email_id=?").bind(error,...args,row.id).run();
+   const retryAt=isBudget?e.budget?.retry_at:e.retryAt;
+   const fallback=isBudget?"date('now','+1 day')":"datetime('now','+5 minutes')";
+   await db.prepare("UPDATE mail_pretranslate_jobs SET state='pending',attempts=attempts+1,error=?,next_try=COALESCE(datetime(?),"+fallback+"),updated_at=datetime('now') WHERE email_id=?").bind(error,retryAt||null,row.id).run();
    done.stopped=error;if(isBudget)break;
   }
  }
