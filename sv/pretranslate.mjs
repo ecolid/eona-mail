@@ -91,7 +91,7 @@ export async function pretranslate(env,translate,{limit=2,scan=100,timeBudgetMs=
    const retryAt=isBudget?e.budget?.retry_at:e.retryAt;
    const fallback=isBudget?"date('now','+1 day')":"datetime('now','+5 minutes')";
    await db.prepare("UPDATE mail_pretranslate_jobs SET state='pending',attempts=attempts+1,error=?,next_try=COALESCE(datetime(?),"+fallback+"),updated_at=datetime('now') WHERE email_id=?").bind(error,retryAt||null,row.id).run();
-   done.stopped=error;if(isBudget)break;
+   done.stopped=error;if(isBudget||error==='translation_provider_quota')break;
   }
  }
  return done;

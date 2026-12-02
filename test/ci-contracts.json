@@ -78,6 +78,10 @@
         {
           "file": "test-inline-translation.mjs",
           "name": "live Workers AI quota opens the old local freeze and honors the account-wide limit"
+        },
+        {
+          "file": "sv/test-pretranslate.mjs",
+          "name": "provider quota refusal creates one shared retry without keeping a reservation"
         }
       ],
       "python": []
