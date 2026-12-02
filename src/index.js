@@ -383,7 +383,7 @@ const AI_TRANSLATE_SHARE = (env) => Number(env.AI_TRANSLATE_SHARE || 2500);
 // 为新信分类保留独立额度；翻译和历史重打不得消耗该余量。
 const AI_TAG_RESERVE = (env) => Number(env.AI_TAG_RESERVE || 600);
 // Background work leaves a separate allowance for explicit reading actions.
-const AI_TRANSLATE_MANUAL_RESERVE = (env) => Math.max(0,Number(env.AI_TRANSLATE_MANUAL_RESERVE ?? 1500));
+const AI_TRANSLATE_MANUAL_RESERVE = (env) => Math.max(0,Number(env.AI_TRANSLATE_MANUAL_RESERVE ?? 400));
 
 async function aiGate(env, ceiling) {
   const day=utcDay(),local=await aiUsageToday(env,day);
@@ -406,12 +406,17 @@ async function aiTranslateGate(env, share) {
 
 const translationHoldPrefix=day=>'translation_hold:'+day+':';
 const translationReserveKey=day=>'translation_reserved:'+day;
+const previousUtcDay=day=>new Date(Date.parse(day)-86400000).toISOString().slice(0,10);
+const translationHoldMs=15*60000;
 const validUsage=usage=>Number.isSafeInteger(usage?.input)&&usage.input>=0
   &&Number.isSafeInteger(usage.output)&&usage.output>=0;
 
-async function settleTranslationHold(env,{day,key,reserve,model},usage) {
-  const statements=[env.MAILDB.prepare('UPDATE backup_state SET v=CAST(MAX(0,CAST(v AS REAL)-?) AS TEXT) WHERE k=?')
-    .bind(reserve,translationReserveKey(day))];
+const reduceTranslationReserve=(db,day,reserve)=>db.prepare(
+  'UPDATE backup_state SET v=CAST(MAX(0,CAST(v AS REAL)-?) AS TEXT) WHERE k=?'
+).bind(reserve,translationReserveKey(day));
+
+async function settleTranslationHold(env,{day,key,reserve,model,releasedAt},usage) {
+  const statements=releasedAt?[]:[reduceTranslationReserve(env.MAILDB,day,reserve)];
   if(key)statements.push(env.MAILDB.prepare('DELETE FROM backup_state WHERE k=?').bind(key));
   if(usage)await aiUsageAdd(env,usage.input,usage.output,'translate-inline',model,day,statements);
   else await env.MAILDB.batch(statements);
@@ -420,13 +425,17 @@ async function settleTranslationHold(env,{day,key,reserve,model},usage) {
 export async function reconcileTranslationReceipts(env) {
   if(!env.TRANSLATION_RECEIPTS)return;
   const work=async()=>{
-    const day=utcDay(),prefix=translationHoldPrefix(day);
-    const yesterday=new Date(Date.parse(day)-86400000).toISOString().slice(0,10);
-    const oldPrefix=translationHoldPrefix(yesterday);
-    await env.MAILDB.prepare('DELETE FROM backup_state WHERE k>=? AND k<?').bind('translation_hold:',oldPrefix).run();
-    const {results}=await env.MAILDB.prepare(`SELECT k,v FROM backup_state
+    const db=env.MAILDB,day=utcDay(),prefix=translationHoldPrefix(day);
+    const oldPrefix=translationHoldPrefix(previousUtcDay(day));
+    const scope=[prefix+'*',oldPrefix+'*'];
+    await db.prepare('DELETE FROM backup_state WHERE k>=? AND k<?').bind('translation_hold:',oldPrefix).run();
+    // Older records only have a mutable poll time. Give them a deadline once.
+    await db.prepare(`UPDATE backup_state SET v=json_set(v,'$.expiresAt',?)
+      WHERE (k GLOB ? OR k GLOB ?) AND CASE WHEN json_valid(v)
+        THEN json_extract(v,'$.expiresAt') IS NULL END`).bind(Date.now()+translationHoldMs,...scope).run();
+    const {results}=await db.prepare(`SELECT k,v FROM backup_state
       WHERE (k GLOB ? OR k GLOB ?) AND CASE WHEN json_valid(v) THEN json_extract(v,'$.checkAfter') END<=?
-      ORDER BY json_extract(v,'$.checkAfter') LIMIT 4`).bind(prefix+'*',oldPrefix+'*',Date.now()).all();
+      ORDER BY json_extract(v,'$.releasedAt') IS NOT NULL,json_extract(v,'$.checkAfter') LIMIT 4`).bind(...scope,Date.now()).all();
     for(const row of results||[]){
       const [,,id]=row.k.split(':');
       const hold=JSON.parse(row.v);
@@ -437,25 +446,48 @@ export async function reconcileTranslationReceipts(env) {
       }else if(receipt?.state==='rejected'){
         await settleTranslationHold(env,{...hold,key:row.k},null);
       }else{
-        hold.checkAfter=Date.now()+120000;
-        await env.MAILDB.prepare('UPDATE backup_state SET v=? WHERE k=?').bind(JSON.stringify(hold),row.k).run();
+        hold.checkAfter=Date.now()+(hold.releasedAt?translationHoldMs:120000);
+        await db.prepare('UPDATE backup_state SET v=? WHERE k=?').bind(JSON.stringify(hold),row.k).run();
       }
     }
+
+    // Release every expired reservation even when the receipt polling batch
+    // is full. Keep its identity for late receipts and quota observations.
+    const now=Date.now();
+    const expired=await db.prepare(`SELECT k,v FROM backup_state WHERE (k GLOB ? OR k GLOB ?)
+      AND CASE WHEN json_valid(v) THEN json_extract(v,'$.releasedAt') IS NULL
+        AND json_extract(v,'$.expiresAt')<=? END`).bind(...scope,now).all();
+    for(const row of expired.results||[]){
+      const hold=JSON.parse(row.v);
+      hold.releasedAt=now;
+      await db.batch([
+        reduceTranslationReserve(db,hold.day,hold.reserve),
+        db.prepare('UPDATE backup_state SET v=? WHERE k=?').bind(JSON.stringify(hold),row.k),
+      ]);
+    }
+    if(expired.results?.length)await logEvent(env,'translation_reservations_expired',String(expired.results.length));
   };
   return env.TRANSLATION_RUN?env.TRANSLATION_RUN(work):work();
 }
 
 async function accountBudget(env,day,local,allocation,reserve) {
   const fallbackLimit=AI_DAILY_NEURONS(env)-allocation;
-  const refresh=local.neurons+reserve>=fallbackLimit;
+  const expired=env.TRANSLATION_RECEIPTS?(await env.MAILDB.prepare(`SELECT
+    json_extract(v,'$.reserve') AS estimate,json_extract(v,'$.expiresAt') AS expiredAt
+    FROM backup_state WHERE k GLOB ? AND CASE WHEN json_valid(v)
+      THEN json_extract(v,'$.releasedAt') IS NOT NULL END`).bind(translationHoldPrefix(day)+'*').all()).results||[]:[];
+  const uncertain=coveredAt=>expired.reduce((sum,hold)=>sum+(hold.expiredAt<=coveredAt?0:hold.estimate),0);
+  const refresh=local.neurons+uncertain(0)+reserve>=fallbackLimit;
   const budgetFrom=observed=>{
     // Analytics can lag behind inference. Carry local bookings after this
-    // observation forward, and keep the local ledger as a lower bound.
+    // observation forward. A verified observation after a lease's deadline
+    // supersedes the estimate. An unavailable meter keeps the fallback safe.
     const provider=observed?.day===day&&Number.isFinite(observed.used)&&observed.used>=0
       &&Number.isFinite(observed.limit)&&observed.limit>0&&Number.isFinite(observed.booked);
+    const coveredAt=provider&&observed.verified===true?Date.parse(observed.at)||0:0;
     return provider
-      ? {used:Math.max(local.booked,observed.used+Math.max(0,local.booked-observed.booked))+local.reserved,limit:Math.max(0,(observed.verified===false?Math.min(observed.limit,AI_DAILY_NEURONS(env)):observed.limit)-allocation)}
-      : {used:local.neurons,limit:Math.max(0,fallbackLimit)};
+      ? {used:Math.max(local.booked,observed.used+Math.max(0,local.booked-observed.booked))+local.reserved+uncertain(coveredAt),limit:Math.max(0,(observed.verified===false?Math.min(observed.limit,AI_DAILY_NEURONS(env)):observed.limit)-allocation)}
+      : {used:local.neurons+uncertain(0),limit:Math.max(0,fallbackLimit)};
   };
   const source=env.TRANSLATION_QUOTA;
   let balance=budgetFrom(source?await source({day,booked:local.booked,refresh}):null);
@@ -483,13 +515,24 @@ export async function cachedInlineTranslation(env,emailId,segments,{automatic=fa
  const work=async()=>{
   let hold;
   return cachedSegments(env,emailId,segments,{refresh,neighborContext,
-   gate:async(reserve,model)=>{
+   gate:async(reserve,model,requestHash)=>{
     const day=utcDay();
-    await inlineTranslationGate(env,day,automatic,reserve);
     const tracked=env.TRANSLATION_RECEIPTS&&env.MAILDB.batch;
+    const now=Date.now();
+    if(tracked){
+     const duplicate=await env.MAILDB.prepare(`SELECT json_extract(v,'$.expiresAt') AS expiresAt FROM backup_state
+       WHERE (k GLOB ? OR k GLOB ?) AND CASE WHEN json_valid(v) THEN
+        json_extract(v,'$.emailId')=? AND json_extract(v,'$.requestHash')=? AND json_extract(v,'$.model')=?
+        AND json_extract(v,'$.releasedAt') IS NULL AND json_extract(v,'$.expiresAt')>? END
+       ORDER BY expiresAt DESC LIMIT 1`).bind(translationHoldPrefix(day)+'*',translationHoldPrefix(previousUtcDay(day))+'*',
+         Number(emailId),requestHash,model,now).first();
+     if(duplicate)throw Object.assign(Error('translation_result_pending'),{retryAt:new Date(duplicate.expiresAt).toISOString()});
+    }
+    await inlineTranslationGate(env,day,automatic,reserve);
     const id=tracked?crypto.randomUUID():null;
     const key=id?translationHoldPrefix(day)+id:null;
-    hold={day,id,key,reserve,model,checkAfter:Date.now()+60000};
+    const reservedAt=Date.now();
+    hold={day,id,key,reserve,model,emailId:Number(emailId),requestHash,checkAfter:reservedAt+60000,expiresAt:reservedAt+translationHoldMs};
     const reserveStatement=env.MAILDB.prepare(`INSERT INTO backup_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET
      v=CAST(CAST(backup_state.v AS REAL)+CAST(excluded.v AS REAL) AS TEXT)`).bind(translationReserveKey(day),String(reserve));
     if(key)await env.MAILDB.batch([reserveStatement,env.MAILDB.prepare('INSERT INTO backup_state(k,v) VALUES(?,?)').bind(key,JSON.stringify(hold))]);
@@ -500,8 +543,11 @@ export async function cachedInlineTranslation(env,emailId,segments,{automatic=fa
     if(!hold.id)return env.AI.run(model,input);
     const response=await env.TRANSLATION_RECEIPTS.run(model,input,hold.id);
     if(response?.state==='completed'&&response.result)return response.result;
-    if(response?.state==='rejected')await settleTranslationHold(env,hold,null);
-    throw Error('translation_unavailable');
+    if(response?.state==='rejected'){
+     await settleTranslationHold(env,hold,null);
+     throw Error('translation_unavailable');
+    }
+    throw Object.assign(Error('translation_unavailable'),{retryAt:new Date(hold.expiresAt).toISOString()});
    },
    accountUsage:async(u,src,out)=>{
     await settleTranslationHold(env,hold,{

@@ -137,9 +137,11 @@ test('multilingual, subject-only, and overlong HTML arrive in the same durable q
 
 test('a transient failed mail leaves a retry and the next due mail can finish',()=>fixture(async f=>{
  for(const id of [1,2])await f.db.prepare('INSERT INTO emails(id,subject,text_body) VALUES(?,?,?)').bind(id,'Status update',body).run();
- const translate=(id,s)=>id===2?Promise.reject(Error('translation_unavailable')):cachedInlineTranslation(f.env,id,s,{automatic:true});
+ const deadline=new Date(Date.now()+15*60000).toISOString();
+ const translate=(id,s)=>id===2?Promise.reject(Object.assign(Error('translation_unavailable'),{retryAt:deadline})):cachedInlineTranslation(f.env,id,s,{automatic:true});
  const stats=await pretranslate(f.env,translate);
  assert.equal(stats.translated,1);
  const rows=(await f.db.prepare('SELECT state,error FROM mail_pretranslate_jobs ORDER BY email_id').all()).results;
  assert.deepEqual(rows.map(row=>({...row})),[{state:'done',error:null},{state:'pending',error:'translation_unavailable'}]);
+ assert.equal(await f.db.prepare('SELECT next_try FROM mail_pretranslate_jobs WHERE email_id=2').first('next_try'),deadline.slice(0,19).replace('T',' '));
 }));
