@@ -9,7 +9,8 @@ class API:
         if path.endswith('/status'):return {'sources':self.states[-1:]}
         if path.endswith('/source-inventory'):return {'ok':True}
         if path.endswith('/source-coverage'):return {'missing':[uid for uid in body.get('uids',[]) if uid not in getattr(self,'known',[]) and not any(r['source']['uid']==uid and r['source']['folder']==body['folder'] for r in self.receipts)]}
-        if path.endswith('/known-copies'):return {'uids':getattr(self,'known',[])}
+        if path.endswith('/known-copies'):
+            return {'uids':getattr(self,'known',[]),'discarded':getattr(self,'discarded',[])}
         if path.endswith('/source-status'):self.states.append(copy.deepcopy(body));return {'ok':True}
         if self.fail==body['source']['uid']:raise ValueError('injected_ingress_failure')
         self.receipts.append(copy.deepcopy(body));return {'id':len(self.receipts)}
@@ -91,6 +92,13 @@ class CollectorTests(unittest.TestCase):
     def test_known_exact_proofs_advance_without_redownloading_and_validity_is_scoped(self):
         api=API();api.known=['1','2'];imap=IMAP([1,2,3]);state=worker.collect_folder(imap,api,self.account,self.folder)
         self.assertEqual([r['source']['uid'] for r in api.receipts],['3']);self.assertEqual(state['backfill_cursor'],3);self.assertEqual(imap.fetched,[3])
+        api.discarded=['4','5']
+        imap.values.extend([4,5,6])
+        state['last_uid']=4
+        state['gaps']=[{'uid':'4','validity':'42','retry_after':0,'historical':False}]
+        latest=worker.collect_folder(imap,api,self.account,self.folder,state)
+        self.assertEqual(latest['gaps'],[])
+        self.assertEqual(imap.fetched,[3,6])
     def test_workspace_sync_owns_sent_and_draft_collection(self):
         api=API();imap=IMAP([1]);imap.login=lambda *_:None;imap.logout=lambda:None
         c={'mode':'personal','sync':{'enabled':True},'accounts':[{'id':'one','imap':{'host':'imap.example.test','port':993,'user':'one','password_env':'MAIL_PASSWORD','folders':[{'name':'INBOX','kind':'inbox'},{'name':'Sent','kind':'sent'},{'name':'Drafts','kind':'drafts'},{'name':'Trash','kind':'trash'}]}}]}
