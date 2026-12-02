@@ -2083,6 +2083,24 @@
       "browser": [
         "standalone Foundation exposes only caller configured applications and account links"
       ]
+    },
+    {
+      "id": "mail-transport-round",
+      "trigger": "reusable",
+      "contract": "同一收件目标的多个源邮箱分别结算，可信探针保留回执而不进入正式邮件档，链路图只标记已观测的节点",
+      "evidence": [
+        "product:docs/DEVELOPMENT.md"
+      ],
+      "browser": [
+        "mail transport highlights only received paths and keeps shared receivers distinct"
+      ],
+      "unit": [
+        {
+          "file": "product/test-transport-probes.mjs",
+          "name": "two source addresses sharing one receiver retain independent proof without storing messages"
+        }
+      ],
+      "python": []
     }
   ],
   "boundaries": [

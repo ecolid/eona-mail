@@ -1,3 +1,4 @@
+import {openTransportProbes} from './transport-probes.mjs';
 import {initializeServiceAPI} from './service-api.mjs';
 import {initializeSourceHealth,sourceFolders,sourceHealth,SOURCE_KINDS} from './source-health.mjs';
 import {readFile,mkdir} from 'node:fs/promises';
@@ -82,6 +83,11 @@ export async function openStore(config,{root=config.data_root,clock=Date.now}={}
     }
     const env={MAIL_ARCHIVE_IDENTITY:resolveArchiveIdentity,MAILDB:db,ATTACH:objects,PUBLIC_HOST:new URL(config.origin).hostname,MAIL_ALIAS_DOMAIN:'',MAX_ATTACHMENT_MB:'0'};
     env.MAIL_SOURCE_HEALTH=()=>sourceHealth(db,config,{clock});
+    if(config.mode==='personal'){
+      const probes=await openTransportProbes(db,config.accounts,clock);
+      env.MAIL_TRANSPORT_STATUS=probes.status;
+      env.MAIL_CONSUME_TRANSPORT_PROBE=probes.consume;
+    }
     const accountIds=mailbox=>config.accounts.filter(a=>a.address.toLowerCase()===String(mailbox).toLowerCase()).map(a=>a.id);
     env.MAIL_MAILBOX_SCOPE=mailbox=>{const ids=accountIds(mailbox);return ids.length?{where:'EXISTS(SELECT 1 FROM product_source_copies sc WHERE sc.email_id=emails.id AND sc.account IN ('+ids.map(()=>'?').join(',')+'))',binds:ids}:null;};
     env.MAIL_MAILBOX_STATS=async(context=env)=>{
@@ -99,6 +105,8 @@ export async function openStore(config,{root=config.data_root,clock=Date.now}={}
       const old=await db.prepare('SELECT * FROM product_source_copies WHERE account=? AND folder=? AND validity=? AND uid=?').bind(...proof).first();
       if(old){if(old.raw_sha!==hash)throw Error('product_source_identity_changed');return {id:old.email_id,stored:false,raw_sha256:hash};}
       const parsed=await PostalMime.parse(raw);
+      const probe=await env.MAIL_CONSUME_TRANSPORT_PROBE?.(parsed,{endpoint:account.address,via:'imap',source:input});
+      if(probe)return {stored:false,probe:true};
       const identity=await resolveArchiveIdentity(raw,parsed);
       const receivedAt=mailSourceReceivedAt(parsed,input.internal_date,clock());
       if(!receivedAt)throw Error('product_source_date_unavailable');
