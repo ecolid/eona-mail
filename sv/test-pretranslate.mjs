@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {SQLiteD1} from './storage.mjs';
 import {pretranslate,htmlTranslationSegments} from './pretranslate.mjs';
-import {cachedInlineTranslation,fetchWithIdentity} from '../src/index.js';
+import {cachedInlineTranslation,configureTranslationStandby,fetchWithIdentity} from '../src/index.js';
 import {protectTranslationText} from '../src/translation-inline.js';
 
 const body='Please review the update. Your project has new information and a status report for this week.';
@@ -176,4 +176,66 @@ test('provider quota refusal creates one shared retry without keeping a reservat
  await f.db.prepare("UPDATE mail_pretranslate_jobs SET next_try=''").run();
  const resumed=await pretranslate(f.env,translate);
  assert.equal(resumed.translated,2);assert.equal(runs,3);assert.equal(Number(await reserved()),0);
+}));
+
+test('a quota refusal shifts the queue to the separately metered standby and the primary resumes after its pause',()=>fixture(async f=>{
+ const day=new Date().toISOString().slice(0,10);
+ const stamps=[];
+ const receipt=async(model,input)=>({state:'completed',result:await f.env.AI.run(model,input)});
+ let refused=false,standbyUsed=0,initialStandbyRead=true;
+ f.env.TRANSLATION_RECEIPTS={run:async(model,input)=>{
+  stamps.push('primary');
+  return refused?{state:'rejected',reason:'provider_quota',code:4006,at:Date.now()}:receipt(model,input);
+ },read:async()=>assert.fail('no outstanding primary receipt')};
+ await configureTranslationStandby(f.env,{account:'secondary',quota:async({day,booked,refresh})=>{
+  if(initialStandbyRead&&!refresh)return null;
+  initialStandbyRead=false;
+  return {day,booked,used:standbyUsed,limit:10000,verified:true,at:new Date().toISOString()};
+ },receipts:{run:async(model,input)=>{stamps.push('standby');return receipt(model,input);},read:async()=>assert.fail('no outstanding standby receipt')}});
+ const add=id=>f.db.prepare('INSERT INTO emails(id,subject,text_body) VALUES(?,?,?)').bind(id,'Project update',body).run();
+ const translate=(id,s)=>cachedInlineTranslation(f.env,id,s,{automatic:true});
+ await add(1);
+ assert.equal((await pretranslate(f.env,translate)).translated,1);
+ refused=true;
+ await add(2);
+ await add(3);
+ assert.equal((await pretranslate(f.env,translate)).translated,2);
+ assert.deepEqual(stamps,['primary','primary','standby','standby']);
+ assert.equal(await f.db.prepare('SELECT calls FROM ai_usage WHERE day=?').bind(day).first('calls'),1);
+ assert.equal(await f.db.prepare('SELECT calls FROM translation_account_usage WHERE day=?').bind('secondary:'+day).first('calls'),2);
+ const reserved=(key)=>f.db.prepare('SELECT v FROM backup_state WHERE k=?').bind('translation_reserved:'+key).first('v');
+ assert.equal(Number(await reserved(day)),0);
+ assert.equal(Number(await reserved('secondary:'+day)),0);
+ assert.equal((await cachedInlineTranslation(f.env,2,['Project update',body])).cached,true);
+ standbyUsed=10000;
+ await add(4);
+ assert.equal((await pretranslate(f.env,translate)).stopped,'translation_budget');
+ assert.equal(stamps.length,4);
+ await f.db.prepare("UPDATE backup_state SET v='0' WHERE k='translation_provider_quota_until'").run();
+ await f.db.prepare("UPDATE mail_pretranslate_jobs SET next_try='' WHERE email_id=4").run();
+ refused=false;
+ assert.equal((await pretranslate(f.env,translate)).translated,1);
+ assert.deepEqual(stamps,['primary','primary','standby','standby','primary']);
+}));
+
+test('unknown receipts stay with the originating account while a translation is in flight',()=>fixture(async f=>{
+ let mode='unknown',standbyRuns=0,primaryRuns=0;
+ const read=async()=>({state:'unknown'});
+ f.env.TRANSLATION_RECEIPTS={run:async()=>{
+  primaryRuns++;
+  return mode==='unknown'?{state:'unknown'}:{state:'rejected',reason:'provider_quota',code:4006};
+ },read};
+ await configureTranslationStandby(f.env,{account:'secondary',quota:async({day,booked})=>({day,booked,used:0,limit:10000,verified:true,at:new Date().toISOString()}),
+  receipts:{run:async()=>{standbyRuns++;return {state:'unknown'};},read}});
+ const source=['Project update',body];
+ await assert.rejects(cachedInlineTranslation(f.env,1,source),/translation_unavailable/);
+ assert.equal(standbyRuns,0);
+ mode='quota';
+ await assert.rejects(cachedInlineTranslation(f.env,2,source),/translation_unavailable/);
+ assert.equal(standbyRuns,1);
+ f.reopen();
+ await f.db.prepare("UPDATE backup_state SET v='0' WHERE k='translation_provider_quota_until'").run();
+ await assert.rejects(cachedInlineTranslation(f.env,2,source),/translation_result_pending/);
+ assert.equal(primaryRuns,2);
+ assert.equal(standbyRuns,1);
 }));
