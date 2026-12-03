@@ -294,6 +294,48 @@ test('reservation expiration is independent of the receipt polling limit and mig
  assert.equal(Number(await db.prepare('SELECT v FROM backup_state WHERE k=?').bind(key).first('v')),50);
 }));
 
+test('late paid receipt blocks resending the same batch but allows smaller batches',()=>quotaFixture(async(db,day)=>{
+ const source=['The package was delivered this morning.','Please check the delivery instructions.'];
+ const calls=[];
+ let lostId,recovered=false;
+ const env={MAILDB:db,AI:mockAI,TRANSLATION_RECEIPTS:{
+  run:async(model,input,id)=>{
+   const items=JSON.parse(input.messages.at(-1).content).items;
+   calls.push(items.length);
+   if(!recovered){lostId=id;return {state:'unknown'};}
+   return {state:'completed',result:await mockAI.run(model,input)};
+  },
+  read:async id=>{assert.equal(id,lostId);return {state:'completed',usage:{input:1106,output:1188}};},
+ }};
+ await assert.rejects(cachedInlineTranslation(env,1,source),/translation_unavailable/);
+ await db.prepare("UPDATE backup_state SET v=json_set(v,'$.checkAfter',0) WHERE k=?").bind('translation_hold:'+day+':'+lostId).run();
+ await reconcileTranslationReceipts(env);
+ const paid=(await db.prepare("SELECT v FROM backup_state WHERE k GLOB 'translation_batch:1:*'").all()).results;
+ assert.equal(paid.length,1);
+ assert.equal(JSON.parse(paid[0].v).reason,'result_lost');
+ recovered=true;
+ const result=await cachedInlineTranslation(env,1,[...source].reverse());
+ assert.equal(result.translated.length,2);
+ assert.deepEqual(calls,[2,1,1]);
+ assert.equal(await db.prepare('SELECT calls FROM ai_usage WHERE day=?').bind(day).first('calls'),3);
+}));
+
+test('legacy translation does not buy empty results again when force is set',()=>quotaFixture(async(db,day)=>{
+ await db.exec("CREATE TABLE emails(id INTEGER PRIMARY KEY,subject TEXT,text_body TEXT);INSERT INTO emails VALUES(1,'Hello','The office opens early tomorrow.');");
+ let purchases=0;
+ const env={MAILDB:db,PUBLIC_HOST:'mail.example.test',AI:{run:async()=>{
+  purchases++;
+  return {response:'',usage:{prompt_tokens:1106,completion_tokens:0}};
+ }}};
+ for(let i=0;i<2;i++){
+  const request=new Request('https://mail.example.test/api/email/1/translate?force=1',{method:'POST',body:'{}',headers:{'content-type':'application/json'}});
+  assert.equal((await fetchWithIdentity(request,env,{authenticated:true})).status,422);
+ }
+ assert.equal(purchases,1);
+ assert.deepEqual({...await db.prepare('SELECT calls,in_tokens,out_tokens FROM ai_usage WHERE day=?').bind(day).first()},
+  {calls:1,in_tokens:1106,out_tokens:0});
+}));
+
 test('non-Latin prose is sent to the translator, and a copied Korean result is repaired',async()=>{
  const source=['배송이 완료되었습니다.','معلومات الحساب الجديدة','お届け予定のお知らせ','Оплата успешно получена.','原本就是中文。'];
  const answers=['已完成配送。','新的账户信息','预计配送通知','付款到账。'];
