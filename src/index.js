@@ -418,16 +418,61 @@ const providerQuotaKey=env=>env.TRANSLATION_ACCOUNT?'translation_provider_quota_
 const providerQuotaRetryMs=5*60000;
 const validUsage=usage=>Number.isSafeInteger(usage?.input)&&usage.input>=0
   &&Number.isSafeInteger(usage.output)&&usage.output>=0;
+const translationBatchKey=(emailId,hash)=>'translation_batch:'+emailId+':'+hash;
+
+function pendingTranslationBatch(expiresAt) {
+  return Object.assign(Error('translation_result_pending'),{retryAt:new Date(expiresAt).toISOString()});
+}
+
+async function checkTranslationBatch(db, key, legacyKey, now) {
+  const {results}=await db.prepare('SELECT v FROM backup_state WHERE k IN (?,?)').bind(key,legacyKey).all();
+  const records=(results||[]).map(row=>JSON.parse(row.v));
+  if(records.some(record=>record.state==='paid'))throw Error('translation_batch_purchased');
+  const pending=records.find(record=>record.expiresAt>now);
+  if(pending)throw pendingTranslationBatch(pending.expiresAt);
+}
+
+function clearTranslationBatch(db, key, attempt, state) {
+  return db.prepare("DELETE FROM backup_state WHERE k=? AND json_extract(v,'$.attempt')=? AND json_extract(v,'$.state')=?")
+    .bind(key,attempt,state);
+}
+
+async function claimTranslationBatch(db,key,legacyKey) {
+  const reservedAt=Date.now(),attempt=crypto.randomUUID(),expiresAt=reservedAt+translationHoldMs;
+  const claim=await db.prepare(`INSERT INTO backup_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v
+    WHERE json_extract(backup_state.v,'$.state')='pending' AND json_extract(backup_state.v,'$.expiresAt')<=?`)
+    .bind(key,JSON.stringify({state:'pending',attempt,expiresAt}),reservedAt).run();
+  if(!claim.meta.changes){
+    await checkTranslationBatch(db,key,legacyKey,Date.now());
+    throw pendingTranslationBatch(reservedAt+60000);
+  }
+  return {attempt,reservedAt,expiresAt};
+}
+
+function saveTranslationPurchase(db,{key,attempt,input,output}) {
+  return db.prepare(`INSERT INTO backup_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`)
+    .bind(key,JSON.stringify({state:'paid',attempt,input,output,at:Date.now()}));
+}
 
 const reduceTranslationReserve=(env,day,reserve)=>env.MAILDB.prepare(
   'UPDATE backup_state SET v=CAST(MAX(0,CAST(v AS REAL)-?) AS TEXT) WHERE k=?'
 ).bind(reserve,translationReserveKey(env,day));
 
-async function settleTranslationHold(env,{day,key,reserve,model,releasedAt},usage,statements=[]) {
+async function settleTranslationHold(env,{day,key,reserve,model,releasedAt,emailId,batchHash,requestHash,attempt,id},usage,statements=[]) {
   if(!releasedAt)statements.push(reduceTranslationReserve(env,day,reserve));
   if(key)statements.push(env.MAILDB.prepare('DELETE FROM backup_state WHERE k=?').bind(key));
-  if(usage)await aiUsageAdd(env,usage.input,usage.output,'translate-inline',model,day,statements);
-  else await env.MAILDB.batch(statements);
+  const hash=batchHash||requestHash;
+  const batchKey=hash&&emailId?translationBatchKey(emailId,hash):null;
+  if(usage){
+    const purchase=batchKey?{key:batchKey,attempt:attempt||id,emailId,input:usage.input,output:usage.output}:null;
+    // Confirm the spend and retain its validation status in the same write.
+    // A lost response or a worker restart cannot clear evidence of payment.
+    if(purchase)statements.push(saveTranslationPurchase(env.MAILDB,purchase));
+    await aiUsageAdd(env,usage.input,usage.output,'translate-inline',model,day,statements);
+    return purchase;
+  }
+  if(batchKey&&attempt)statements.push(clearTranslationBatch(env.MAILDB,batchKey,attempt,'pending'));
+  await env.MAILDB.batch(statements);
 }
 
 function providerQuotaError(retryAt) {
@@ -492,7 +537,8 @@ async function reconcileAccountReceipts(env) {
     let receipt;
     try{receipt=await env.TRANSLATION_RECEIPTS.read(id);}catch{}
     if(receipt?.state==='completed'&&validUsage(receipt.usage)){
-      await settleTranslationHold(env,{...hold,key:row.k},receipt.usage);
+      const purchase=await settleTranslationHold(env,{...hold,key:row.k},receipt.usage);
+      if(purchase)await recordUnusableTranslation(env,purchase,'result_lost');
     }else if(receipt?.state==='rejected'){
       await settleRejectedTranslation(env,{...hold,key:row.k},receipt);
     }else{
@@ -510,10 +556,12 @@ async function reconcileAccountReceipts(env) {
   for(const row of expired.results||[]){
     const hold=JSON.parse(row.v);
     hold.releasedAt=now;
-    await db.batch([
+    const releases=[
       reduceTranslationReserve(env,hold.day,hold.reserve),
       db.prepare('UPDATE backup_state SET v=? WHERE k=?').bind(JSON.stringify(hold),row.k),
-    ]);
+    ];
+    if(hold.batchHash&&hold.attempt)releases.push(clearTranslationBatch(db,translationBatchKey(hold.emailId,hold.batchHash),hold.attempt,'pending'));
+    await db.batch(releases);
   }
   if(expired.results?.length)await logEvent(env,'translation_reservations_expired',String(expired.results.length));
 }
@@ -571,13 +619,24 @@ async function inlineTranslationGate(env,day,automatic,reserve) {
   }
 }
 
+async function recordUnusableTranslation(env,purchase,reason) {
+  await env.MAILDB.prepare(`UPDATE backup_state SET v=json_set(v,'$.reason',?) WHERE k=?
+    AND json_extract(v,'$.attempt')=? AND json_extract(v,'$.state')='paid'`)
+    .bind(reason,purchase.key,purchase.attempt).run();
+  await logEvent(env,'translation_unusable_output',JSON.stringify({emailId:purchase.emailId,
+    reason,input:purchase.input,output:purchase.output}));
+}
+
 async function translateFromAccount(env,emailId,segments,{automatic,refresh,neighborContext}) {
+  const db=env.MAILDB;
   let hold;
   return cachedSegments(env,emailId,segments,{refresh,neighborContext,
-   gate:async(reserve,model,requestHash)=>{
+   gate:async(reserve,model,requestHash,batchHash)=>{
     const day=utcDay();
     const tracked=env.TRANSLATION_RECEIPTS&&env.MAILDB.batch;
     const now=Date.now();
+    const batchKey=translationBatchKey(emailId,batchHash),legacyKey=translationBatchKey(emailId,requestHash);
+    await checkTranslationBatch(db,batchKey,legacyKey,now);
     if(tracked){
      const accounts=env.TRANSLATION_STANDBY?['',env.TRANSLATION_STANDBY.account]:[''];
      const prefixes=accounts.flatMap(account=>[translationHoldPrefix(day,account)+'*',translationHoldPrefix(previousUtcDay(day),account)+'*']);
@@ -587,13 +646,13 @@ async function translateFromAccount(env,emailId,segments,{automatic,refresh,neig
         AND json_extract(v,'$.releasedAt') IS NULL AND json_extract(v,'$.expiresAt')>? END
        ORDER BY expiresAt DESC LIMIT 1`).bind(...prefixes,
          Number(emailId),requestHash,model,now).first();
-     if(duplicate)throw Object.assign(Error('translation_result_pending'),{retryAt:new Date(duplicate.expiresAt).toISOString()});
+     if(duplicate)throw pendingTranslationBatch(duplicate.expiresAt);
     }
     await inlineTranslationGate(env,day,automatic,reserve);
-    const id=tracked?crypto.randomUUID():null;
+    const {attempt,reservedAt,expiresAt}=await claimTranslationBatch(db,batchKey,legacyKey);
+    const id=tracked?attempt:null;
     const key=id?translationHoldPrefix(day,env.TRANSLATION_ACCOUNT)+id:null;
-    const reservedAt=Date.now();
-    hold={day,id,key,reserve,model,emailId:Number(emailId),requestHash,checkAfter:reservedAt+60000,expiresAt:reservedAt+translationHoldMs};
+    hold={day,id,key,reserve,model,emailId:Number(emailId),requestHash,batchHash,attempt,checkAfter:reservedAt+60000,expiresAt};
     const reserveStatement=env.MAILDB.prepare(`INSERT INTO backup_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET
      v=CAST(CAST(backup_state.v AS REAL)+CAST(excluded.v AS REAL) AS TEXT)`).bind(translationReserveKey(env,day),String(reserve));
     if(key)await env.MAILDB.batch([reserveStatement,env.MAILDB.prepare('INSERT INTO backup_state(k,v) VALUES(?,?)').bind(key,JSON.stringify(hold))]);
@@ -611,12 +670,17 @@ async function translateFromAccount(env,emailId,segments,{automatic,refresh,neig
     }
     throw Object.assign(Error('translation_unavailable'),{retryAt:new Date(hold.expiresAt).toISOString()});
    },
-   accountUsage:async(u,src,out)=>{
-    await settleTranslationHold(env,hold,{
+   accountUsage:(u,src,out)=>settleTranslationHold(env,hold,{
       input:u.prompt_tokens??u.input_tokens??Math.round(src/3),
       output:u.completion_tokens??u.output_tokens??Math.round(out/1.5),
-    });
-   }
+   }),
+   onBatchValidated:async purchase=>{
+    if(purchase)await clearTranslationBatch(db,purchase.key,purchase.attempt,'paid').run();
+   },
+   onBatchUnusable:(purchase,reason)=>purchase&&recordUnusableTranslation(env,purchase,reason),
+  }).catch(error=>{
+   if(error.translationTerminal)throw Error('translation_no_progress',{cause:error});
+   throw error;
   });
 }
 
@@ -786,7 +850,7 @@ const TRANSLATE_SYSTEM = '你是邮件翻译。把用户给的外文邮件正文
   + '3) 只输出译文,不要解释、不要标题、不要「以下是翻译」;'
   + '4) 本来就是中文的段落原样照抄。';
 
-export async function translateText(env, text, { model } = {}) {
+export async function translateText(env, text, { model,emailId } = {}) {
   const paragraphs = splitParagraphs(text);
   if (!paragraphs.length) return { paragraphs: [], translated: [], model: null, truncated: false, inTok: 0, outTok: 0 };
   let source = paragraphs.join('\n\n');
@@ -795,6 +859,16 @@ export async function translateText(env, text, { model } = {}) {
   const messages = [{ role: 'system', content: TRANSLATE_SYSTEM }, { role: 'user', content: source }];
   const maxTokens = Math.min(4000, Math.ceil(source.length * 0.9) + 200);
   const candidates = model ? [model] : await translateModelOrder(env);
+  const key=emailId?translationBatchKey(emailId,await inlineSourceHash(['plain-translation-v1',source])):null;
+  let attempt;
+  if(key){
+    try{
+      ({attempt}=await claimTranslationBatch(env.MAILDB,key,key));
+    }catch(error){
+      if(error.message==='translation_batch_purchased')throw Error('translation_no_progress',{cause:error});
+      throw error;
+    }
+  }
   let used = null, res = null, lastErr = null;
   for (const m of candidates) {
     try {
@@ -813,13 +887,19 @@ export async function translateText(env, text, { model } = {}) {
   else if (res && typeof res.response === 'string') out = res.response;
   else if (typeof res === 'string') out = res;
   out = String(out || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  if (!out) throw new Error('翻译模型没有返回内容');
   const u = (res && res.usage) || {};
-  const inTok = u.prompt_tokens || u.input_tokens || Math.round(source.length / 3);
-  const outTok = u.completion_tokens || u.output_tokens || Math.round(out.length / 1.5);
-  await aiUsageAdd(env, inTok, outTok, 'translate',used);
+  const inTok = u.prompt_tokens ?? u.input_tokens ?? Math.round(source.length / 3);
+  const outTok = u.completion_tokens ?? u.output_tokens ?? Math.round(out.length / 1.5);
+  const purchase=key?{key,attempt,emailId,input:inTok,output:outTok}:null;
+  await aiUsageAdd(env,inTok,outTok,'translate',used,utcDay(),purchase?[saveTranslationPurchase(env.MAILDB,purchase)]:[]);
   const translated = splitParagraphs(out);
-  return { paragraphs: splitParagraphs(source), translated, model: used, truncated, inTok, outTok };
+  const originals=splitParagraphs(source);
+  const outputTruncated=res?.choices?.[0]?.finish_reason==='length'||(outTok>=maxTokens&&translated.length!==originals.length);
+  if(!translated.length||outputTruncated){
+    if(purchase)await recordUnusableTranslation(env,purchase,outputTruncated?'truncated':'empty_response');
+    throw Error('translation_no_progress');
+  }
+  return {paragraphs:originals,translated,model:used,truncated,inTok,outTok,purchase};
 }
 
 // 当天试过不能用的模型记在 backup_state(translate_bad:<model> = 日期),能用的记 translate_model。
@@ -1077,14 +1157,16 @@ export async function backfillTranslations(env, limit = 2, scan = 30, { share } 
     const gate = await aiTranslateGate(env, share === undefined ? AI_TRANSLATE_SHARE(env) : share);
     if (!gate.open) { done.stopped = `${gate.why} ${Math.round(gate.used)}/${gate.limit} neurons`; lastOld = lo; break; }
     try {
-      const r = await translateText(env, row.text_body);
+      const r = await translateText(env,row.text_body,{emailId:row.id});
       await env.MAILDB.prepare(
         "INSERT INTO translations (email_id, lang, model, paragraphs, translated, truncated, created_at) VALUES (?, 'zh', ?, ?, ?, ?, datetime('now')) "
         + 'ON CONFLICT(email_id) DO UPDATE SET lang = excluded.lang, model = excluded.model, paragraphs = excluded.paragraphs, translated = excluded.translated, truncated = excluded.truncated, created_at = excluded.created_at'
       ).bind(row.id, r.model, JSON.stringify(r.paragraphs), JSON.stringify(r.translated), r.truncated ? 1 : 0).run();
+      if(r.purchase)await clearTranslationBatch(env.MAILDB,r.purchase.key,r.purchase.attempt,'paid').run();
       done.translated += 1;
     } catch (e) {
       await logEvent(env, 'translate_error', `自动 #${row.id} ${e}`);
+      if(e.message==='translation_no_progress')continue;
       lastOld = lo;   // 这封没翻成,游标别越过它
       // 新方向同理:这一轮出错就不把 tr_hi 往前挪,不然这批比上次新的信永远不会再被自动翻
       newest = null;
@@ -2210,6 +2292,7 @@ async function handleFetch(request, env, trustedIdentity = null) {
       }catch(error){
         await logEvent(env,'translate_inline_error','#'+row.id+' '+(error.name==='TimeoutError'?'translation_timeout':/^translation_[a-z_]+$/.test(error.message)?error.message:'translation_unavailable'));
         if(error.message==='translation_provider_quota')return json({ok:false,error:'翻译服务触发账号限额，稍后可重试。',retry_at:error.retryAt},429);
+        if(error.message==='translation_no_progress')return json({ok:false,error:'部分译文未通过校验，已停止重复翻译。原邮件仍可阅读。'},422);
         return json({ok:false,...(error.budget?{budget:error.budget}:{}),error:error.message==='translation_budget'?(error.budget?.remaining>0?'今日翻译余量不足以处理当前内容，已完成的译文会保留。':'今日翻译额度已用完，额度恢复后可继续。'):error.name==='TimeoutError'?'翻译等待超时，请重试。原邮件已保留。':'翻译暂时不可用，原邮件已保留。请重试。'},error.message==='translation_budget'?429:502);
       }
     }
@@ -2226,12 +2309,17 @@ async function handleFetch(request, env, trustedIdentity = null) {
     const gate = await aiGate(env);
     if (!gate.open) return json({ ok: false, error: `今天的免费 AI 额度用完了(${Math.round(gate.used)}/${gate.limit} neurons),明早再翻` }, 429);
     let r;
-    try { r = await translateText(env, row.text_body); }
-    catch (e) { await logEvent(env, 'translate_error', `#${row.id} ${e}`); return json({ ok: false, error: '翻译失败:' + String(e).slice(0, 160) }, 502); }
+    try { r=await translateText(env,row.text_body,{emailId:row.id}); }
+    catch (e) {
+      await logEvent(env,'translate_error',`#${row.id} ${e}`);
+      if(e.message==='translation_no_progress')return json({ok:false,error:'部分译文未通过校验，已停止重复翻译。原邮件仍可阅读。'},422);
+      return json({ok:false,error:'翻译失败:'+String(e).slice(0,160)},502);
+    }
     await env.MAILDB.prepare(
       'INSERT INTO translations (email_id, lang, model, paragraphs, translated, truncated, created_at) VALUES (?, \'zh\', ?, ?, ?, ?, datetime(\'now\')) '
       + 'ON CONFLICT(email_id) DO UPDATE SET lang = excluded.lang, model = excluded.model, paragraphs = excluded.paragraphs, translated = excluded.translated, truncated = excluded.truncated, created_at = excluded.created_at'
     ).bind(row.id, r.model, JSON.stringify(r.paragraphs), JSON.stringify(r.translated), r.truncated ? 1 : 0).run();
+    if(r.purchase)await clearTranslationBatch(env.MAILDB,r.purchase.key,r.purchase.attempt,'paid').run();
     await logEvent(env, 'translate_ok', `#${row.id} ${r.model} ${r.paragraphs.length} 段 in ${r.inTok}/out ${r.outTok}`);
     return json({ ok: true, cached: false, model: r.model, truncated: r.truncated, paragraphs: r.paragraphs, translated: r.translated });
   }

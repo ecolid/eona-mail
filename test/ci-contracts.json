@@ -98,6 +98,18 @@
         {
           "file": "sv/test-pretranslate.mjs",
           "name": "both provider refusals settle once and resume at the first account retry"
+        },
+        {
+          "file": "sv/test-pretranslate.mjs",
+          "name": "charged invalid batches stop repeating across the reader, account switch, and restart"
+        },
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "late paid receipt blocks resending the same batch but allows smaller batches"
+        },
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "legacy translation does not buy empty results again when force is set"
         }
       ],
       "python": []
