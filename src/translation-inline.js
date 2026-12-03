@@ -64,6 +64,25 @@ function translationBatches(items){
  return batches;
 }
 
+function translationResponse(raw,text,items,maxTokens){
+ if(raw?.choices?.[0]?.finish_reason==='length')throw Error('translation_output_truncated');
+ try{
+  const parsed=(raw?.response&&typeof raw.response==='object')?raw.response:JSON.parse(String(text).replace(/<think>[\s\S]*?<\/think>/gi,'').replace(/^```(?:json)?\s*|\s*```$/g,'').trim());
+  if(!Array.isArray(parsed.items)||parsed.items.length!==items.length)throw Error('translation_segment_count');
+  const ids=new Set(items.map(item=>item.id));
+  const result=new Map();
+  for(const {id,text} of parsed.items){
+   if(!Number.isInteger(id)||!ids.has(id)||typeof text!=='string'||result.has(id)||text.length>16000)throw Error('translation_segment_invalid');
+   result.set(id,text);
+  }
+  return result;
+ }catch(error){
+  const generated=raw?.usage?.completion_tokens??raw?.usage?.output_tokens;
+  if(generated>=maxTokens)throw Error('translation_output_truncated');
+  throw error;
+ }
+}
+
 export async function translateInline(env,segments,{accountUsage=async()=>{},gate=async()=>true,run=(model,input)=>env.AI.run(model,input),onValidated=async()=>{},neighborContext=''}={}) {
  validateInlineSegments(segments);const protectedTexts=segments.map(protectTranslationText);const translated=new Array(segments.length);let model='';
  const candidates=[...new Set(String(env.TRANSLATE_MODEL||'@cf/meta/llama-3.3-70b-instruct-fp8-fast').split(',').map(x=>x.trim()).filter(x=>x&&!x.includes('gemma-3-12b-it')))];
@@ -89,11 +108,13 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
      {role:'user',content:JSON.stringify({items,...(context?{read_only_context:context}:{})})} ]});
     const text=raw?.choices?.[0]?.message?.content??raw?.response??(typeof raw==='string'?raw:'');
     await accountUsage(raw?.usage||{},size,typeof text==='object'?JSON.stringify(text).length:String(text).length);
-    const parsed=(raw?.response&&typeof raw.response==='object')?raw.response:JSON.parse(String(text).replace(/<think>[\s\S]*?<\/think>/gi,'').replace(/^```(?:json)?\s*|\s*```$/g,'').trim());
-    if(!Array.isArray(parsed.items)||parsed.items.length!==items.length)throw Error('translation_segment_count');
-    const ids=new Set(items.map(x=>x.id)),map=new Map();for(const x of parsed.items){if(!Number.isInteger(x.id)||!ids.has(x.id)||typeof x.text!=='string'||map.has(x.id)||x.text.length>16000)throw Error('translation_segment_invalid');map.set(x.id,x.text);}
-    result=map;model=name;break;
-   }catch(error){last=error;}
+    result=translationResponse(raw,text,items,maxTokens);
+    model=name;
+    break;
+   }catch(error){
+    if(error.message==='translation_output_truncated')throw error;
+    last=error;
+   }
   }
   if(!result)throw last||Error('translation_unavailable');
   return result;
@@ -102,19 +123,22 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
   const restored=validateTranslationResult(segments[id],protectedTexts[id].restore(text));
   await onValidated(id,restored,model);translated[id]=restored;
  }
- async function translateItems(items){
-  if(!items.length)return;
+ async function requestInParts(items,context,repair,consume){
   let result;
-  try{result=await request(items,neighborContext);}
+  try{result=await request(items,context,repair);}
   catch(error){
-   // Local quota rejected the request before it reached the provider. A
-   // smaller group can still make progress and commit its nodes.
-   if(!error.canSplitBatch||items.length===1||error.budget?.remaining===0)throw error;
+   const couldFitQuota=!repair&&error.canSplitBatch&&error.budget?.remaining!==0;
+   // Commit validated subgroups before requesting the rest. A later quota
+   // refusal can then resume from the same node cache.
+   if(items.length===1||(!couldFitQuota&&error.message!=='translation_output_truncated'))throw error;
    const split=Math.ceil(items.length/2);
-   await translateItems(items.slice(0,split));
-   await translateItems(items.slice(split));
+   await requestInParts(items.slice(0,split),context,repair,consume);
+   await requestInParts(items.slice(split),context,repair,consume);
    return;
   }
+  await consume(items,result);
+ }
+ async function acceptItems(items,result){
   const failed=[];
   for(const item of items){
    try{await accept(item.id,result.get(item.id));}
@@ -136,7 +160,9 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
   }
   const retry=new Map();
   for(const batch of translationBatches(fragments)){
-   for(const [id,text] of await request(batch,'',true))retry.set(id,text);
+   await requestInParts(batch,'',true,(_items,translated)=>{
+    for(const [id,text] of translated)retry.set(id,text);
+   });
   }
   let error;
   for(const {item,pieces,fragments:parts} of failed){
@@ -164,6 +190,6 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
   if(hasForeignProse(prose)&&!isTranslationLiteral(prose,segments[id]))items.push({id,text:p.source});
   else await accept(id,p.source);
  }
- for(const batch of translationBatches(items))await translateItems(batch);
+ for(const batch of translationBatches(items))await requestInParts(batch,neighborContext,false,acceptItems);
  return {version:1,model,segments,translated,truncated:false};
 }
