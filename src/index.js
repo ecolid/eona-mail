@@ -434,6 +434,12 @@ function providerQuotaError(retryAt) {
   return Object.assign(Error('translation_provider_quota'),{retryAt:new Date(retryAt).toISOString()});
 }
 
+function translationQuotaRetryAt(error) {
+  if(error.message==='translation_provider_quota')return Date.parse(error.retryAt);
+  if(error.message==='translation_budget')return Date.parse(error.budget?.retry_at??error.budget?.reset_at);
+  return NaN;
+}
+
 async function settleRejectedTranslation(env,hold,receipt) {
   if(receipt.reason!=='provider_quota'){
     await settleTranslationHold(env,hold,null);
@@ -625,6 +631,12 @@ export async function cachedInlineTranslation(env,emailId,segments,{automatic=fa
    try{return await translateFromAccount(standbyTranslationEnvironment(env),emailId,segments,options);}
    catch(standbyError){
     if(standbyError?.message==='translation_standby_unavailable')throw error;
+    const primaryRetry=translationQuotaRetryAt(error);
+    if(primaryRetry<translationQuotaRetryAt(standbyError)){
+     const retryAt=new Date(primaryRetry).toISOString();
+     if(standbyError.budget)standbyError.budget.retry_at=retryAt;
+     else standbyError.retryAt=retryAt;
+    }
     throw standbyError;
    }
   }
