@@ -309,3 +309,57 @@ test('both provider refusals settle once and resume at the first account retry',
  assert.equal((await pretranslate(f.env,translate)).translated,1);
  assert.deepEqual(calls,['primary','standby','primary']);
 }));
+
+test('charged invalid batches stop repeating across the reader, account switch, and restart',()=>fixture(async f=>{
+ const subject='Project update';
+ const bad='This particular update has no valid translation.';
+ const good='A different message has a valid translation.';
+ const calls=[];
+ const quota=async({day,booked})=>({day,booked,used:0,limit:10000,verified:true,at:new Date().toISOString()});
+ const malformed={state:'completed',result:{response:'{"items":[',usage:{prompt_tokens:1186,completion_tokens:114}}};
+ const read=async()=>assert.fail('received results have already settled');
+ const contents=input=>JSON.parse(input.messages.at(-1).content).items.map(item=>item.text);
+ f.env.TRANSLATION_QUOTA=quota;
+ f.env.TRANSLATION_RECEIPTS={run:async(_model,input)=>{
+  const texts=contents(input);
+  calls.push({account:'primary',texts});
+  if(texts.length===2)return malformed;
+  return {state:'rejected',reason:'provider_quota',code:4006,at:Date.now()};
+ },read};
+ await configureTranslationStandby(f.env,{account:'secondary',quota,receipts:{run:async(model,input)=>{
+  const texts=contents(input);
+  calls.push({account:'standby',texts});
+  if(texts.includes(bad))return malformed;
+  return {state:'completed',result:await f.env.AI.run(model,input)};
+ },read}});
+ await f.db.exec('CREATE TABLE event_log(kind TEXT,detail TEXT);');
+ const add=(id,value)=>f.db.prepare('INSERT INTO emails(id,subject,text_body) VALUES(?,?,?)').bind(id,subject,value).run();
+ await add(2,bad);
+ await add(1,good);
+ const translate=(id,segments)=>cachedInlineTranslation(f.env,id,segments,{automatic:true});
+ const first=await pretranslate(f.env,translate);
+ assert.equal(first.translated,1);
+ assert.equal(first.stopped,'translation_no_progress');
+ const jobs=(await f.db.prepare('SELECT state,error FROM mail_pretranslate_jobs ORDER BY email_id').all()).results;
+ assert.deepEqual(jobs.map(row=>({...row})),[{state:'done',error:null},{state:'blocked',error:'translation_no_progress'}]);
+ assert.equal(calls.filter(x=>x.texts.includes(bad)&&x.texts.length===2).length,1);
+ assert.equal(calls.filter(x=>x.texts[0]===bad&&x.texts.length===1).length,2,'one smaller batch and one changed repair');
+ const events=(await f.db.prepare("SELECT detail FROM event_log WHERE kind='translation_unusable_output'").all()).results;
+ assert.equal(events.length,3);
+ assert.ok(events.every(row=>JSON.parse(row.detail).output===114));
+ const held=(await f.db.prepare("SELECT SUM(CAST(v AS REAL)) AS n FROM backup_state WHERE k GLOB 'translation_reserved:*'").first()).n;
+ assert.equal(held,0);
+
+ f.reopen();
+ await f.db.prepare("UPDATE backup_state SET v='0' WHERE k='translation_provider_quota_until'").run();
+ const count=calls.length;
+ for(let i=0;i<55;i++)await pretranslate(f.env,translate);
+ const mailRequest=new Request('https://mail.example.invalid/api/email/2/translate',{method:'POST',
+  headers:{'content-type':'application/json'},body:JSON.stringify({format:'inline-v1',segments:[bad]})});
+ const response=await fetchWithIdentity(mailRequest,f.env,{authenticated:true});
+ assert.equal(response.status,422);
+ assert.match((await response.json()).error,/已停止重复翻译/);
+ assert.equal(calls.length,count);
+ assert.equal((await cachedInlineTranslation(f.env,2,[subject])).cached,true,'validated parts remain available');
+ assert.equal(await f.db.prepare('SELECT text_body FROM emails WHERE id=2').first('text_body'),bad);
+}));
