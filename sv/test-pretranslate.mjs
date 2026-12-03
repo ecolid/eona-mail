@@ -67,6 +67,41 @@ test('a failed later chunk resumes completed chunks without paying for them agai
  assert.equal(completed.translated,1);assert.equal(f.calls(),3);
 }));
 
+test('an output-capped batch is split and cached during the same inbox pass',()=>fixture(async f=>{
+ const paragraphs=[body,body+' Please review the next steps.',body+' The project will be launched next week.',body+' You can review the report tomorrow.'];
+ const html=paragraphs.map(text=>'<p>'+text+'</p>').join('');
+ await f.db.prepare('INSERT INTO emails(id,subject,text_body,html_key) VALUES(1,?,?,?)').bind('Project update',body,'html/long').run();
+ f.env.ATTACH={get:async()=>({text:async()=>html})};
+ const batches=[];
+ f.env.TRANSLATION_RECEIPTS={
+  run:async(model,input)=>{
+   const items=JSON.parse(input.messages.at(-1).content).items;
+   batches.push(items.map(item=>item.id));
+   const result=items.length===5
+    ? {response:'{"items":[{"id":0,"text":"项目进展',usage:{prompt_tokens:75,completion_tokens:input.max_tokens}}
+    : await f.env.AI.run(model,input);
+   return {state:'completed',result};
+  },
+  read:async()=>assert.fail('truncation has a settled receipt'),
+ };
+ const result=await pretranslate(f.env,(id,segments)=>cachedInlineTranslation(f.env,id,segments,{automatic:true}));
+ assert.equal(result.translated,1);
+ assert.deepEqual(batches,[[0,1,2,3,4],[0,1,2],[3,4]]);
+ const job=await f.db.prepare('SELECT state,attempts,error FROM mail_pretranslate_jobs WHERE email_id=1').first();
+ assert.deepEqual({...job},{state:'done',attempts:0,error:null});
+ const usage=await f.db.prepare('SELECT calls,out_tokens FROM ai_usage').first();
+ assert.equal(usage.calls,3);
+ assert.ok(usage.out_tokens>160);
+ const reserved=await f.db.prepare("SELECT SUM(CAST(v AS REAL)) AS n FROM backup_state WHERE k GLOB 'translation_reserved:*'").first('n');
+ assert.equal(reserved,0);
+ const reader=await fetchWithIdentity(new Request('https://mail.example.invalid/api/email/1/translate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({format:'inline-v1',segments:paragraphs})}),f.env,{authenticated:true});
+ assert.equal(reader.status,200);
+ const read=await reader.json();
+ assert.equal(read.cached,true);
+ assert.deepEqual(read.translated,['译 Project update',...paragraphs.map(text=>'译 '+text)]);
+ assert.equal(batches.length,3);
+}));
+
 test('concurrent foreground/background requests share one successful purchase',()=>fixture(async f=>{
  const source=['Project update',body,'Sony'];
  const [a,b]=await Promise.all([cachedInlineTranslation(f.env,1,source,{automatic:true}),cachedInlineTranslation(f.env,1,source)]);
@@ -238,4 +273,39 @@ test('unknown receipts stay with the originating account while a translation is 
  await assert.rejects(cachedInlineTranslation(f.env,2,source),/translation_result_pending/);
  assert.equal(primaryRuns,2);
  assert.equal(standbyRuns,1);
+}));
+
+test('both provider refusals settle once and resume at the first account retry',()=>fixture(async f=>{
+ const now=Date.now();
+ const calls=[];
+ let blocked=true;
+ const quota=async({day,booked})=>({day,booked,used:0,limit:10000,verified:true,at:new Date().toISOString()});
+ const receipts=(account,refusedAt)=>({
+  run:async(model,input)=>{
+   calls.push(account);
+   return blocked?{state:'rejected',reason:'provider_quota',code:4006,at:refusedAt}
+    :{state:'completed',result:await f.env.AI.run(model,input)};
+  },
+  read:async()=>assert.fail('provider refusal has already settled'),
+ });
+ f.env.TRANSLATION_QUOTA=quota;
+ f.env.TRANSLATION_RECEIPTS=receipts('primary',now-120000);
+ await configureTranslationStandby(f.env,{account:'secondary',quota,receipts:receipts('standby',now)});
+ await f.db.prepare('INSERT INTO emails(id,subject,text_body) VALUES(1,?,?)').bind('Project update',body).run();
+ const translate=(id,segments)=>cachedInlineTranslation(f.env,id,segments,{automatic:true});
+ const first=await pretranslate(f.env,translate);
+ assert.equal(first.stopped,'translation_provider_quota');
+ assert.deepEqual(calls,['primary','standby']);
+ const jobDue=await f.db.prepare('SELECT next_try FROM mail_pretranslate_jobs WHERE email_id=1').first('next_try');
+ assert.equal(jobDue,new Date(now+180000).toISOString().slice(0,19).replace('T',' '));
+ assert.equal(await f.db.prepare("SELECT SUM(CAST(v AS REAL)) AS n FROM backup_state WHERE k GLOB 'translation_reserved:*'").first('n'),0);
+ assert.equal(await f.db.prepare("SELECT COUNT(*) AS n FROM backup_state WHERE k GLOB 'translation_hold:*'").first('n'),0);
+ f.reopen();
+ await pretranslate(f.env,translate);
+ assert.deepEqual(calls,['primary','standby']);
+ blocked=false;
+ await f.db.prepare("UPDATE backup_state SET v='0' WHERE k='translation_provider_quota_until'").run();
+ await f.db.prepare("UPDATE mail_pretranslate_jobs SET next_try=datetime('now') WHERE email_id=1").run();
+ assert.equal((await pretranslate(f.env,translate)).translated,1);
+ assert.deepEqual(calls,['primary','standby','primary']);
 }));

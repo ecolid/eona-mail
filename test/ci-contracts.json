@@ -16,6 +16,10 @@
         {
           "file": "test-inline-translation.mjs",
           "name": "long reader nodes split losslessly without changing existing cache keys"
+        },
+        {
+          "file": "sv/test-pretranslate.mjs",
+          "name": "an output-capped batch is split and cached during the same inbox pass"
         }
       ],
       "python": []
@@ -90,6 +94,10 @@
         {
           "file": "sv/test-pretranslate.mjs",
           "name": "unknown receipts stay with the originating account while a translation is in flight"
+        },
+        {
+          "file": "sv/test-pretranslate.mjs",
+          "name": "both provider refusals settle once and resume at the first account retry"
         }
       ],
       "python": []
