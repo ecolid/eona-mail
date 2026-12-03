@@ -82,6 +82,14 @@
         {
           "file": "sv/test-pretranslate.mjs",
           "name": "provider quota refusal creates one shared retry without keeping a reservation"
+        },
+        {
+          "file": "sv/test-pretranslate.mjs",
+          "name": "a quota refusal shifts the queue to the separately metered standby and the primary resumes after its pause"
+        },
+        {
+          "file": "sv/test-pretranslate.mjs",
+          "name": "unknown receipts stay with the originating account while a translation is in flight"
         }
       ],
       "python": []
