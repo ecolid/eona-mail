@@ -110,6 +110,22 @@ test('smaller batches save partial translations when a full request exceeds loca
 });
 test('full translation splits long input without truncation and checks every segment',async()=>{const source=Array.from({length:25},(_,i)=>'Paragraph '+i+' '+('word '.repeat(80)));let calls=0;const r=await translateInline({AI:{run:async(...args)=>{calls++;return mockAI.run(...args)}},TRANSLATE_MODEL:'@cf/meta/llama-3.3-70b-instruct-fp8-fast'},source);assert.ok(calls>1);assert.equal(r.truncated,false);assert.equal(r.translated.length,source.length);assert.ok(r.translated.at(-1).endsWith(source.at(-1)));});
 test('missing IDs cannot be cached as a successful translation',async()=>{await assert.rejects(translateInline({AI:{run:async()=>({response:'{"items":[]}'})}},['First','Second']),/segment_count/);});
+test('an invalid segment id does not discard other translations or accept an ambiguous value',async()=>{
+ const source=['Your update is ready.','The invoice is available.','Please review the latest report.','We will contact you tomorrow.'];
+ const requests=[];
+ const beforeRetry=[];
+ const result=await translateInline({AI:{run:async(_model,input)=>{
+  const ids=JSON.parse(input.messages.at(-1).content).items.map(item=>item.id);
+  requests.push(ids);
+  if(requests.length===1)return {response:{items:[{id:3,text:'我们明天联系您。'},{id:1,text:'发票已准备好。'},
+   {id:0,text:'您的更新已就绪。'},{id:2,text:42},{id:1,text:'不要采用这个有冲突的译文。'},{id:91,text:'没有来源。'}]}};
+  assert.deepEqual(ids,[1,2]);
+  assert.deepEqual(beforeRetry,[0,3]);
+  return {response:{items:[{id:1,text:'可以查看发票了。'},{id:2,text:'请查看最新报告。'}]}};
+ }}},source,{onValidated:async id=>{if(requests.length===1)beforeRetry.push(id);}});
+ assert.deepEqual(requests,[[0,1,2,3],[1,2]]);
+ assert.deepEqual(result.translated,['您的更新已就绪。','可以查看发票了。','请查看最新报告。','我们明天联系您。']);
+});
 test('input bounds and quota prevent unbounded model calls',async()=>{assert.throws(()=>validateInlineSegments(['x'.repeat(8001)]),/size_limit/);let called=false;await assert.rejects(translateInline({AI:{run:async()=>{called=true;}}},['mail'],{gate:async()=>false}),/budget/);assert.equal(called,false);});
 test('authenticated root labels own login mode before scripts execute',async()=>{
  const db=new SQLiteD1(':memory:');try{

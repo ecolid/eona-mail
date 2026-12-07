@@ -108,6 +108,42 @@ test('concurrent foreground/background requests share one successful purchase',(
  assert.equal(f.calls(),1);assert.deepEqual([a.cached,b.cached].sort(),[false,true]);assert.deepEqual(a.translated,b.translated);
 }));
 
+test('truncated replies keep complete translations before buying only missing mail segments',()=>fixture(async f=>{
+ const subject='Project update';
+ const paragraphs=[body,'Please confirm the delivery date.','The contract will be ready tomorrow.','Please reply when convenient.'];
+ await f.db.prepare('INSERT INTO emails(id,subject,text_body,html_key) VALUES(1,?,?,?)').bind(subject,body,'html/partial').run();
+ f.env.ATTACH={get:async()=>({text:async()=>paragraphs.map(text=>`<p>${text}</p>`).join('')})};
+ const existing=['项目进展','请查看更新。','请确认交货日期。'];
+ const batches=[];
+ f.env.TRANSLATION_RECEIPTS={
+  run:async(_model,input)=>{
+   const items=JSON.parse(input.messages.at(-1).content).items;
+   batches.push(items.map(item=>item.id));
+   if(batches.length===1){
+    const complete=existing.map((text,id)=>JSON.stringify({id,text})).join(',');
+    const reply={response:'{"items":['+complete+',{"id":3,"text":"合同',usage:{prompt_tokens:100,completion_tokens:input.max_tokens}};
+    return {state:'completed',result:reply};
+   }
+   assert.deepEqual(batches.at(-1),[3,4]);
+   assert.equal(await f.db.prepare('SELECT COUNT(*) AS n FROM translation_segment_cache WHERE email_id=1').first('n'),3);
+   return {state:'completed',result:{response:{items:[{id:3,text:'合同明天就会准备好。'},{id:4,text:'方便时请回复。'}]},usage:{prompt_tokens:55,completion_tokens:35}}};
+  },
+  read:async()=>assert.fail('each response already provided a receipt'),
+ };
+ const stats=await pretranslate(f.env,(id,segments)=>cachedInlineTranslation(f.env,id,segments,{automatic:true}));
+ assert.equal(stats.translated,1);
+ assert.deepEqual(batches,[[0,1,2,3,4],[3,4]]);
+ assert.equal(await f.db.prepare('SELECT calls FROM ai_usage').first('calls'),2);
+ assert.equal(await f.db.prepare("SELECT json_extract(v,'$.reason') AS reason FROM backup_state WHERE k GLOB 'translation_batch:1:*'").first('reason'),'truncated');
+ f.reopen();
+ const reader=await fetchWithIdentity(new Request('https://mail.example.invalid/api/email/1/translate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({format:'inline-v1',segments:paragraphs})}),f.env,{authenticated:true});
+ assert.equal(reader.status,200);
+ const value=await reader.json();
+ assert.equal(value.cached,true);
+ assert.deepEqual(value.translated,[...existing,'合同明天就会准备好。','方便时请回复。']);
+ assert.equal(batches.length,2);
+}));
+
 test('unknown provider usage remains reserved across restarts and stops further purchases',()=>fixture(async f=>{
  let purchases=0;f.env.AI.run=async()=>{purchases++;throw Error('upstream_timeout');};
  await assert.rejects(cachedInlineTranslation(f.env,1,['Project update',body]),/timeout/);
