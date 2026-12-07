@@ -20,6 +20,14 @@
         {
           "file": "sv/test-pretranslate.mjs",
           "name": "an output-capped batch is split and cached during the same inbox pass"
+        },
+        {
+          "file": "sv/test-pretranslate.mjs",
+          "name": "truncated replies keep complete translations before buying only missing mail segments"
+        },
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "an invalid segment id does not discard other translations or accept an ambiguous value"
         }
       ],
       "python": []

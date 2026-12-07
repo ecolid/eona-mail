@@ -73,23 +73,49 @@ function translationBatches(items){
  return batches;
 }
 
-function translationResponse(raw,text,items,maxTokens){
- if(raw?.choices?.[0]?.finish_reason==='length')throw Error('translation_output_truncated');
- try{
-  const parsed=(raw?.response&&typeof raw.response==='object')?raw.response:JSON.parse(String(text).replace(/<think>[\s\S]*?<\/think>/gi,'').replace(/^```(?:json)?\s*|\s*```$/g,'').trim());
-  if(!Array.isArray(parsed.items)||parsed.items.length!==items.length)throw Error('translation_segment_count');
-  const ids=new Set(items.map(item=>item.id));
-  const result=new Map();
-  for(const {id,text} of parsed.items){
-   if(!Number.isInteger(id)||!ids.has(id)||typeof text!=='string'||result.has(id)||text.length>16000)throw Error('translation_segment_invalid');
-   result.set(id,text);
-  }
-  return result;
- }catch(error){
-  const generated=raw?.usage?.completion_tokens??raw?.usage?.output_tokens;
-  if(generated>=maxTokens)throw Error('translation_output_truncated');
-  throw error;
+function completeItemsFromTruncatedReply(text){
+ const prefix=/^\{\s*"items"\s*:\s*\[/.exec(text);
+ if(!prefix)return [];
+ // The response schema uses flat objects. A partial JSON string or object
+ // cannot be a translation, even if its ID has already arrived.
+ const entry=/\s*(\{(?:[^{}"\\]|"(?:[^"\\]|\\[\s\S])*")*\})\s*(?:,|(?=\]|$))/y;
+ entry.lastIndex=prefix[0].length;
+ const complete=[];
+ for(let match=entry.exec(text);match;match=entry.exec(text)){
+  try{complete.push(JSON.parse(match[1]));}
+  catch{break;}
  }
+ return complete;
+}
+
+function translationResponse(raw,text,items,maxTokens){
+ const source=String(text).replace(/<think>[\s\S]*?<\/think>/gi,'').replace(/^```(?:json)?\s*|\s*```$/g,'').trim();
+ const generated=raw?.usage?.completion_tokens??raw?.usage?.output_tokens;
+ const capped=raw?.choices?.[0]?.finish_reason==='length'||generated>=maxTokens;
+ let entries,recovered=false;
+ try{
+  const parsed=(raw?.response&&typeof raw.response==='object')?raw.response:JSON.parse(source);
+  if(!Array.isArray(parsed?.items))throw Error('translation_segment_count');
+  entries=parsed.items;
+ }catch(error){
+  if(!capped)throw error;
+  entries=completeItemsFromTruncatedReply(source);
+  recovered=true;
+ }
+ const ids=new Set(items.map(item=>item.id)),seen=new Set(),result=new Map();
+ for(const entry of entries){
+  const id=entry?.id;
+  if(!ids.has(id))continue;
+  if(seen.has(id)){result.delete(id);continue;}
+  seen.add(id);
+  if(typeof entry.text==='string'&&entry.text.length<=16000)result.set(id,entry.text);
+ }
+ const issue=recovered||result.size<items.length?(capped?'truncated':'invalid_response'):null;
+ if(issue&&!result.size){
+  if(capped)throw Error('translation_output_truncated');
+  throw Error(entries.length===items.length?'translation_segment_invalid':'translation_segment_count');
+ }
+ return {result,issue};
 }
 
 export async function translateInline(env,segments,{accountUsage=async()=>{},gate=async()=>true,run=(model,input)=>env.AI.run(model,input),onValidated=async()=>{},onBatchValidated=async()=>{},onBatchUnusable=async()=>{},neighborContext=''}={}) {
@@ -129,15 +155,17 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
    }
    const text=raw?.choices?.[0]?.message?.content??raw?.response??(typeof raw==='string'?raw:'');
    const purchase=await accountUsage(raw?.usage||{},size,typeof text==='object'?JSON.stringify(text).length:String(text).length);
+   let parsed;
    try{
-    const result=translationResponse(raw,text,items,maxTokens);
-    model=name;
-    return {result,purchase};
+    parsed=translationResponse(raw,text,items,maxTokens);
    }catch(error){
     error.unusableResponse=true;
     await onBatchUnusable(purchase,error.message==='translation_output_truncated'?'truncated':'invalid_response');
     throw error;
    }
+   model=name;
+   if(parsed.issue)await onBatchUnusable(purchase,parsed.issue);
+   return {...parsed,purchase};
   }
   throw last||Error('translation_unavailable');
  }
@@ -170,7 +198,20 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
    if(blocked)throw blocked;
    return;
   }
-  await consume(items,response.result,response.purchase);
+  if(!response.issue){await consume(items,response.result,response.purchase);return;}
+  const completed=items.filter(item=>response.result.has(item.id));
+  const missing=items.filter(item=>!response.result.has(item.id));
+  let blocked;
+  try{
+   // Keep the failed purchase in the ledger. The complete items still go
+   // through the same validation and cache writes as a normal response.
+   await consume(completed,response.result,null);
+  }catch(error){
+   if(!error.translationTerminal)throw error;
+   blocked=error;
+  }
+  if(missing.length)await requestInParts(missing,context,repair,consume);
+  if(blocked)throw blocked;
  }
  async function acceptItems(items,result,purchase){
   const failed=[];
@@ -202,7 +243,7 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
   for(const batch of translationBatches(fragments)){
    await requestInParts(batch,'',true,(_items,translated,purchase)=>{
     for(const [id,text] of translated)retry.set(id,text);
-    purchases.push(purchase);
+    if(purchase)purchases.push(purchase);
    });
   }
   let error;
