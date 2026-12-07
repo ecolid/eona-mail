@@ -31,6 +31,25 @@ test('protected-only nodes preserve exact dates, brands and codes without a mode
  const r=await translateInline({AI:{run:async()=>{throw Error('unnecessary_purchase');}}},source);
  assert.deepEqual(r.translated,source);
 });
+test('product specifications preserve identifiers while surrounding prose still translates',async()=>{
+ const spec='Example Graphics Orion RTX 5070 12G GAMING TRIO OC 12GB GDDR7 PCI Express Gen 5';
+ const prose='Your graphics card will ship in 2 days.';
+ const db=new SQLiteD1(':memory:');
+ try{
+  let calls=0;
+  const env={MAILDB:db,AI:{run:async(_model,input)=>{
+   calls++;
+   const {items}=JSON.parse(input.messages.at(-1).content);
+   assert.deepEqual(items,[{id:1,text:'Your graphics card will ship in __KEEP_1_0__ days.'}]);
+   return {response:{items:[{id:1,text:'您的显卡将在 __KEEP_1_0__ 天内发货。'}]}};
+  }}};
+  const expected=[spec,'您的显卡将在 2 天内发货。'];
+  assert.deepEqual((await cachedSegments(env,1,[spec,prose])).translated,expected);
+  const cached=await cachedSegments(env,1,[spec,prose],{cacheOnly:true});
+  assert.deepEqual(cached.translated,expected);
+  assert.equal(calls,1);
+ }finally{db.close();}
+});
 test('fragment repair leaves the protected values outside model output',async()=>{
  let calls=0;
  const r=await translateInline({AI:{run:async(model,input)=>{

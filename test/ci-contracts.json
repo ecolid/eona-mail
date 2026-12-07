@@ -54,6 +54,10 @@
         {
           "file": "test-inline-translation.mjs",
           "name": "brand and contact name literals stay intact while actionable title-case phrases translate"
+        },
+        {
+          "file": "test-inline-translation.mjs",
+          "name": "product specifications preserve identifiers while surrounding prose still translates"
         }
       ],
       "python": []
