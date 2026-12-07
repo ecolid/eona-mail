@@ -38,16 +38,25 @@ export function validateTranslatedText(source,text){
  return text;
 }
 
-function translatedProse(protectedText) {
- return protectedText.pieces.filter(part=>!protectedText.saved.has(part)).join(' ');
+function isTranslatableFragment(text) {
+ return hasForeignProse(text)&&!isTranslationLiteral(text);
+}
+
+function proseToTranslate(source,protectedText) {
+ const fragments=protectedText.pieces.filter(part=>!protectedText.saved.has(part));
+ const prose=fragments.join(' ');
+ if(!hasForeignProse(prose)||isTranslationLiteral(prose,source))return '';
+ // A long product specification can join several names and identifiers.
+ // Preserve it when the same fragment rules used for repair find no prose.
+ if(protectedText.saved.size&&!fragments.some(isTranslatableFragment))return '';
+ return prose;
 }
 
 export function validateTranslationResult(source,text,{knownArchive=false}={}){
  validateTranslatedText(source,text);
  if(knownArchive)return text;
- const prose=translatedProse(protectTranslationText(source));
- if(hasForeignProse(prose)&&!isTranslationLiteral(prose,source)&&
-    (prose.trim().split(/\s+/u).length>1||/[^\x00-\x7f]/u.test(prose))&&
+ const prose=proseToTranslate(source,protectTranslationText(source));
+ if(prose&&(prose.trim().split(/\s+/u).length>1||/[^\x00-\x7f]/u.test(prose))&&
     (source.trim()===text.trim()||!/\p{Script=Han}/u.test(text)))throw Error('translation_text_untranslated');
  return text;
 }
@@ -183,7 +192,7 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
    const protectedText=protectedTexts[item.id];
    const pieces=[...protectedText.pieces],parts=[];
    for(const [i,text] of pieces.entries()){
-    if(protectedText.saved.has(text)||!hasForeignProse(text)||isTranslationLiteral(text))continue;
+    if(protectedText.saved.has(text)||!isTranslatableFragment(text))continue;
     const id=fragments.length;
     fragments.push({id,text});parts.push({index:i,id});
    }
@@ -223,8 +232,7 @@ export async function translateInline(env,segments,{accountUsage=async()=>{},gat
  }
  const items=[];
  for(const [id,p] of protectedTexts.entries()){
-  const prose=translatedProse(p);
-  if(hasForeignProse(prose)&&!isTranslationLiteral(prose,segments[id]))items.push({id,text:p.source});
+  if(proseToTranslate(segments[id],p))items.push({id,text:p.source});
   else await accept(id,p.source);
  }
  for(const batch of translationBatches(items))await requestInParts(batch,neighborContext,false,acceptItems);
