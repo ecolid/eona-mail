@@ -4,13 +4,23 @@ import {timingSafeEqual} from 'node:crypto';
 const json=(value,status=200)=>Response.json(value,{status,headers:{'cache-control':'no-store'}});
 const equal=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 export async function sourceAPI(request,store,config,{secrets,runJobs=async()=>[],clock=Date.now}){
- const path=new URL(request.url).pathname;
+ const url=new URL(request.url),path=url.pathname;
     if(config.mode!=='personal'||!equal(request.headers.get('authorization'),'Bearer '+secrets('MAIL_WORKER_TOKEN')))return json({error:'forbidden'},403);
-    if(path==='/internal/product/status'&&request.method==='GET')return json({accounts:publicAccounts(config),sources:(await store.db.prepare('SELECT * FROM product_source_status').all()).results,jobs:await store.jobs.inspect(),inventories:(await store.db.prepare('SELECT * FROM product_source_inventory').all()).results,audits:(await store.db.prepare('SELECT * FROM product_source_audit').all()).results});
+    if(path==='/internal/product/status'&&request.method==='GET'){
+      const account=url.searchParams.get('account');
+      if(account!==null&&!config.accounts.some(a=>a.id===account&&a.imap))return json({error:'source_account_invalid'},400);
+      async function rows(table){
+        const statement=store.db.prepare('SELECT * FROM '+table+(account===null?'':' WHERE account=?'));
+        return (await (account===null?statement:statement.bind(account)).all()).results;
+      }
+      const result={sources:await rows('product_source_status'),inventories:await rows('product_source_inventory'),audits:await rows('product_source_audit')};
+      if(account!==null)return json({...result,polls:await rows('product_source_polls')});
+      return json({...result,accounts:publicAccounts(config),jobs:await store.jobs.inspect()});
+    }
     if(request.method!=='POST')return json({error:'method_not_allowed'},405);
     if(path==='/internal/product/run')return json({jobs:await runJobs()});
     const body=await request.json().catch(()=>null);if(!body)return json({error:'invalid_json'},400);
-    if(['/internal/product/source-inventory','/internal/product/source-coverage'].includes(path)){try{return json(await sourceHealthAPI(path,body,store,config,{clock}));}catch(error){return json({error:error.message},400);}}
+    if(['/internal/product/source-inventory','/internal/product/source-coverage','/internal/product/source-poll'].includes(path)){try{return json(await sourceHealthAPI(path,body,store,config,{clock}));}catch(error){return json({error:error.message},400);}}
     if(path==='/internal/product/known-copies'){
       const account=config.accounts.find(a=>a.id===body.account);
       if((!account?.imap||!(await sourceFolders(store.db,account)).some(f=>f.name===body.folder))||typeof body.validity!=='string'||!/^\d+$/.test(body.validity)||!Array.isArray(body.uids)||body.uids.length>100||body.uids.some(x=>typeof x!=='string'||!/^\d+$/.test(x)))return json({error:'source_proof_query_invalid'},400);

@@ -2141,6 +2141,43 @@
         }
       ],
       "python": []
+    },
+    {
+      "id": "mail-source-scheduling",
+      "trigger": "reusable",
+      "contract": "独立调度真实增量与低频对账。慢信箱隔离、原件缺口与邮箱限额继续保留",
+      "evidence": [
+        "docs/DEVELOPMENT.md#直连收件任务调度"
+      ],
+      "browser": [],
+      "unit": [
+        {
+          "file": "product/test-source-health.mjs",
+          "name": "scheduled inbox freshness is independent of full coverage and rolls back to legacy evidence"
+        }
+      ],
+      "python": [
+        {
+          "file": "product/test-imap.py",
+          "name": "test_inbox_reads_new_only_then_background_keeps_unseen_new_uids_for_foreground"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_failed_new_original_stays_a_live_gap_when_history_audits_it"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_inventory_and_coverage_have_their_own_cadence"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_restart_preserves_provider_cooldown_for_both_lanes"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_slow_account_cannot_stop_others_or_overlap_its_own_pass"
+        }
+      ]
     }
   ],
   "boundaries": [

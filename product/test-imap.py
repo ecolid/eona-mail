@@ -1,4 +1,4 @@
-import copy,importlib.util,pathlib,unittest,tempfile
+import copy,datetime,importlib.util,pathlib,threading,unittest,tempfile
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('worker',pathlib.Path(__file__).with_name('imap-worker.py'))
 worker=importlib.util.module_from_spec(spec);spec.loader.exec_module(worker)
@@ -156,5 +156,110 @@ class CollectorTests(unittest.TestCase):
         state=worker.collect_folder(imap,api,self.account,self.folder,old)
         self.assertEqual(state['state'],'error');self.assertEqual(state['gaps'],old['gaps'])
         self.assertEqual([r['source']['validity'] for r in api.receipts],['43'])
+
+class ScheduledCollectorTests(unittest.TestCase):
+    inbox={'name':'INBOX','kind':'inbox'}
+    archive={'name':'Archive','kind':'archive'}
+
+    def setUp(self):
+        self.account={'id':'one','imap':{'host':'imap.example.test','port':993,
+                      'user':'fixture','password_env':'MAIL_PASSWORD','folders':[self.inbox,self.archive]}}
+        self.config={'mode':'personal','accounts':[self.account]}
+        self.state={'account':'one','folder':'INBOX','validity':'42',
+                    'last_uid':2,'backfill_cursor':0,'backfill_until':2}
+        self.now=10_000
+
+    def stamp(self,offset=0):
+        return datetime.datetime.fromtimestamp(self.now+offset,datetime.timezone.utc).isoformat()
+
+    def test_inbox_reads_new_only_then_background_keeps_unseen_new_uids_for_foreground(self):
+        imap=IMAP([1,2,3])
+        api=API()
+        fast=worker.collect_folder(imap,api,self.account,self.inbox,self.state,phase='incoming')
+        self.assertEqual([x['source']['uid'] for x in api.receipts],['3'])
+        self.assertFalse(fast['new_pending'])
+        self.assertEqual(fast['backfill_cursor'],0)
+        imap.values.append(4)
+        slow=worker.collect_folder(imap,api,self.account,self.inbox,fast,audit=True,phase='history')
+        self.assertEqual([x['source']['uid'] for x in api.receipts],['3','1','2'])
+        self.assertEqual(slow['last_uid'],3)
+        worker.collect_folder(imap,api,self.account,self.inbox,slow,phase='incoming')
+        self.assertFalse(api.receipts[-1]['source']['historical'])
+        self.assertEqual(api.receipts[-1]['source']['uid'],'4')
+
+    def test_failed_new_original_stays_a_live_gap_when_history_audits_it(self):
+        imap=IMAP([3])
+        api=API()
+        with patch.object(worker,'read_original',side_effect=RuntimeError('source_original_unavailable')):
+            fast=worker.collect_folder(imap,api,self.account,self.inbox,{**self.state,'backfill_cursor':2},phase='incoming')
+        self.assertTrue(fast['new_pending'])
+        self.assertFalse(fast['gaps'][0]['historical'])
+        fast['gaps'][0]['retry_after']=0
+        slow=worker.collect_folder(imap,api,self.account,self.inbox,fast,audit=True,phase='history')
+        self.assertEqual(api.receipts,[])
+        self.assertEqual(slow['gaps'],fast['gaps'])
+        worker.collect_folder(imap,api,self.account,self.inbox,slow,phase='incoming')
+        self.assertFalse(api.receipts[-1]['source']['historical'])
+
+    def test_inventory_and_coverage_have_their_own_cadence(self):
+        snapshot={'inventories':[{'checked_at':self.stamp(),'folders_json':'[]'}],
+                  'sources':[{**self.state,'backfill_cursor':2,'checked_at':self.stamp()},
+                             {'folder':'Archive','checked_at':self.stamp()}],
+                  'audits':[{'folder':'INBOX','checked_at':self.stamp(-1000),'missing_json':'[]'},
+                            {'folder':'Archive','checked_at':self.stamp(),'missing_json':'[]'}]}
+        self.assertIsNone(worker.background_work(self.config,self.account,snapshot,0,self.now))
+        snapshot['sources'][1]['checked_at']=self.stamp(-181)
+        self.assertEqual(worker.background_work(self.config,self.account,snapshot,0,self.now),
+                         ('folder',self.archive,False))
+        snapshot['audits'][0]['checked_at']=self.stamp(-1805)
+        self.assertEqual(worker.background_work(self.config,self.account,snapshot,0,self.now),
+                         ('folder',self.inbox,True))
+        snapshot['inventories'][0]['checked_at']=self.stamp(-601)
+        self.assertEqual(worker.background_work(self.config,self.account,snapshot,0,self.now),
+                         ('inventory',None,False))
+
+    def test_restart_preserves_provider_cooldown_for_both_lanes(self):
+        outer=self
+        class Snapshot:
+            def call(self,path,body=None):
+                outer.assertEqual(path,'/internal/product/status?account=one')
+                return {'sources':[], 'polls':[{'checked_at':outer.stamp(-60),'error':'source_imap_quota'}]}
+        def connect(*args,**kwargs):
+            self.fail('cooldown opened a connection')
+        context=(self.config,{},Snapshot(),connect)
+        with patch.object(worker.time,'time',return_value=self.now):
+            for kind in ('incoming','background'):
+                result=worker.scheduled_source_pass(context,self.account,kind,0,lambda event:None)
+                self.assertEqual(result,{'state':'cooldown','retry':840})
+
+    def test_slow_account_cannot_stop_others_or_overlap_its_own_pass(self):
+        stop=threading.Event()
+        started=threading.Event()
+        release=threading.Event()
+        peers=threading.Event()
+        seen=[]
+        def run_pass(context,account,kind,last_history,report):
+            seen.append((account['id'],kind))
+            if account['id']=='one':
+                started.set()
+                release.wait(5)
+            elif kind=='incoming':
+                peers.set()
+            return {'state':'ok'}
+        accounts=[self.account,{'id':'two','imap':{'host':'imap.example.test'}}]
+        context=({**self.config,'accounts':accounts},{},None,None)
+        daemon=threading.Thread(target=worker.run_scheduled,
+              args=(lambda:context,stop),kwargs={'interval':30,'report':lambda event:None,'run_pass':run_pass})
+        daemon.start()
+        try:
+            self.assertTrue(started.wait(3))
+            self.assertTrue(peers.wait(3))
+            self.assertEqual([kind for account,kind in seen if account=='one'],['incoming'])
+        finally:
+            stop.set()
+            release.set()
+            daemon.join(5)
+        self.assertFalse(daemon.is_alive())
+
 
 if __name__=='__main__':unittest.main()
