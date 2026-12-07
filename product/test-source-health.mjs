@@ -37,3 +37,34 @@ test('UIDVALIDITY changes and a removed directory cannot erase an unresolved ori
  await sourceHealthAPI('/internal/product/source-inventory',{account:'one',state:'connected',folders:account.imap.folders},store,config);
  h=(await sourceHealth(store.db,config)).accounts[0];assert.equal(h.coverage,'incomplete');assert.equal(h.folders[1].error,'source_directory_removed');assert.equal(h.folders[1].missing_count,1);
 });
+
+test('scheduled inbox freshness is independent of full coverage and rolls back to legacy evidence',async t=>{
+ const {store,config}=await fixture(t);
+ let time=1000000000000;const options={clock:()=>time};
+ const inbox={account:'one',folder:'INBOX'};
+ const catalog={account:'one',state:'connected',folders:account.imap.folders};
+ const read=async()=>(await sourceHealth(store.db,config,options)).accounts[0];
+ await sourceHealthAPI('/internal/product/source-inventory',{...catalog,scheduled:true},store,config,options);
+ await sourceHealthAPI('/internal/product/source-coverage',{...inbox,validity:'1',uids:[]},store,config,options);
+ await sourceHealthAPI('/internal/product/source-poll',{...inbox,error:''},store,config,options);
+ const first=await read();
+ assert.equal(first.folders[0].poll.state,'ok');
+ time+=6*60_000;
+ const expired=await read();
+ assert.equal(expired.folders[0].poll.state,'stale');
+ assert.equal(expired.folders[0].state,'complete');
+ assert.equal(expired.connection,'stale');
+ await sourceHealthAPI('/internal/product/source-coverage',{...inbox,error:'source_folder_unavailable'},store,config,options);
+ await sourceHealthAPI('/internal/product/source-poll',{...inbox,error:''},store,config,options);
+ const archivedError=await read();
+ assert.equal(archivedError.folders[0].state,'error');
+ assert.equal(archivedError.folders[0].poll.state,'ok');
+ time+=1000;
+ await sourceHealthAPI('/internal/product/source-poll',{...inbox,error:'source_new_pending'},store,config,options);
+ const pending=await read();
+ assert.equal(pending.folders[0].poll.state,'error');
+ assert.equal(pending.folders[0].poll.last_success,archivedError.folders[0].poll.checked_at);
+ await assert.rejects(()=>sourceHealthAPI('/internal/product/source-poll',{...inbox,folder:'Archive',error:''},store,config,options),/source_poll_invalid/);
+ await sourceHealthAPI('/internal/product/source-inventory',catalog,store,config,options);
+ assert.equal((await read()).folders[0].poll,undefined);
+});
