@@ -38,16 +38,17 @@ def examine(connection,folder):
     if any(not u.isdigit() for u in uids):raise RuntimeError('invalid_sent_uid')
     return validity,[int(u) for u in uids]
 
-def fetch_raw(connection,uid,directory):
+def fetch_raw(connection,uid,directory,*,limit=256*1024*1024,check_fetch=None):
     """Read complete literals; RFC822.SIZE is a hint, not a truncation boundary.
 
     Some providers return a stale/normalized size. A discrepancy is checked
     against one atomic BODY.PEEK[] literal before accepting the original bytes.
     """
     status,parts=connection.uid('FETCH',str(uid),'(RFC822.SIZE)')
+    if check_fetch:check_fetch(status,parts)
     meta=b' '.join(p for p in parts or [] if isinstance(p,bytes));size=re.search(rb'RFC822.SIZE (\d+)',meta)
     if status!='OK' or not size:raise RuntimeError('sent_size_missing')
-    declared=int(size[1]);limit=256*1024*1024
+    declared=int(size[1])
     if declared>limit:raise RuntimeError('sent_original_too_large')
     fd,path=tempfile.mkstemp(dir=directory,prefix='.sent-raw-')
     try:
@@ -55,6 +56,7 @@ def fetch_raw(connection,uid,directory):
             offset=0;need_full=False
             while True:
                 count=512*1024;status,parts=connection.uid('FETCH',str(uid),f'(BODY.PEEK[]<{offset}.{count}>)')
+                if check_fetch:check_fetch(status,parts)
                 chunks=[p[1] for p in parts or [] if isinstance(p,tuple) and isinstance(p[1],bytes)]
                 if status!='OK':raise RuntimeError('sent_body_incomplete')
                 if len(chunks)!=1:need_full=True;break
@@ -65,6 +67,7 @@ def fetch_raw(connection,uid,directory):
                 if len(chunk)<count:break
             if need_full or offset!=declared:
                 status,parts=connection.uid('FETCH',str(uid),'(BODY.PEEK[])')
+                if check_fetch:check_fetch(status,parts)
                 literals=[p for p in parts or [] if isinstance(p,tuple) and isinstance(p[1],bytes)]
                 if status!='OK' or len(literals)!=1:raise RuntimeError('sent_body_incomplete')
                 header,raw=literals[0];length=re.search(rb'\{(\d+)\}$',header)

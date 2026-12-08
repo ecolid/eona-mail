@@ -1,4 +1,4 @@
-import copy,datetime,importlib.util,pathlib,threading,unittest,tempfile
+import copy,datetime,importlib.util,json,pathlib,threading,unittest,tempfile,urllib.error
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('worker',pathlib.Path(__file__).with_name('imap-worker.py'))
 worker=importlib.util.module_from_spec(spec);spec.loader.exec_module(worker)
@@ -16,7 +16,8 @@ class API:
         self.receipts.append(copy.deepcopy(body));return {'id':len(self.receipts)}
 
 class IMAP:
-    def __init__(self,values=range(1,6)):self.values=list(values);self.validity=b'42';self.bad_select=False;self.fetched=[];self.selected=[]
+    raw=b'From: sender@example.test\r\n\r\nOriginal body'
+    def __init__(self,values=range(1,6)):self.values=list(values);self.validity=b'42';self.bad_select=False;self.fetched=[];self.selected=[];self.sizes={}
     def select(self,name,readonly):
         assert readonly is True;self.selected.append(name)
         return ('NO' if self.bad_select else 'OK'),[]
@@ -28,8 +29,12 @@ class IMAP:
         if command=='search':
             start,end=args[-1].split(':');end=max(self.values,default=0) if end=='*' else int(end)
             return 'OK',[b' '.join(str(x).encode() for x in self.values if int(start)<=x<=end)]
-        assert command=='fetch' and args[-1]=='(UID FLAGS INTERNALDATE BODY.PEEK[])'
-        uid=int(args[0]);self.fetched.append(uid);return 'OK',[(f'1 (UID {uid} FLAGS (\\Seen) INTERNALDATE "7-Feb-2014 15:30:56 +0800" BODY[] {{40}}'.encode(),b'From: sender@example.test\r\n\r\nOriginal body')]
+        assert command=='fetch'
+        uid=int(args[0])
+        if args[-1]=='(UID RFC822.SIZE)':
+            return 'OK',[f'1 (UID {uid} RFC822.SIZE {self.sizes.get(uid,len(self.raw))})'.encode()]
+        assert args[-1]=='(UID FLAGS INTERNALDATE BODY.PEEK[])'
+        self.fetched.append(uid);return 'OK',[(f'1 (UID {uid} FLAGS (\\Seen) INTERNALDATE "7-Feb-2014 15:30:56 +0800" BODY[] {{40}}'.encode(),self.raw)]
 
 class CollectorTests(unittest.TestCase):
     account={'id':'one'}
@@ -128,7 +133,8 @@ class CollectorTests(unittest.TestCase):
             first=worker.collect_folder(imap,api,self.account,self.folder)
         self.assertEqual(first['state'],'error');self.assertEqual(first['backfill_cursor'],4)
         self.assertEqual([r['source']['uid'] for r in api.receipts],['1','3','4'])
-        self.assertEqual(first['gaps'],[{'uid':'2','validity':'42','historical':True,'retry_after':1300}])
+        self.assertEqual(first['gaps'],[{'uid':'2','validity':'42','historical':True,'retry_after':1300,
+                                        'attempts':1,'reason':'original'}])
         persisted=next(s for s in api.states if s['backfill_cursor']==2)
         self.assertEqual(persisted['gaps'][0]['uid'],'2')
         # Recreate the worker from only the API's durable JSON status.
@@ -231,6 +237,121 @@ class ScheduledCollectorTests(unittest.TestCase):
             for kind in ('incoming','background'):
                 result=worker.scheduled_source_pass(context,self.account,kind,0,lambda event:None)
                 self.assertEqual(result,{'state':'cooldown','retry':840})
+
+    def test_original_failure_stops_after_four_attempts_and_accepts_exact_proof(self):
+        api=API()
+        imap=IMAP([3,4])
+        state={**self.state,'backfill_cursor':2}
+        read=worker.read_original
+        attempts=[]
+        def unavailable(client,uid,**kwargs):
+            if uid==3:
+                attempts.append(uid)
+                raise RuntimeError('source_original_unavailable')
+            return read(client,uid,**kwargs)
+        def scan(now,phase='incoming',audit=False):
+            saved={**state,'gaps_json':json.dumps(state.get('gaps',[]))}
+            saved.pop('gaps',None)
+            with patch.object(worker.time,'time',return_value=now):
+                return worker.collect_folder(imap,api,self.account,self.inbox,saved,phase=phase,audit=audit)
+        with patch.object(worker,'read_original',side_effect=unavailable):
+            state=scan(self.now)
+            self.assertEqual([4],imap.fetched)
+            for attempt,delay in enumerate(worker.ORIGINAL_RETRY_DELAYS,1):
+                due=state['gaps'][0]['retry_after']
+                state=scan(due-1)
+                self.assertEqual(attempt,len(attempts))
+                self.assertEqual(delay,due-(self.now+sum(worker.ORIGINAL_RETRY_DELAYS[:attempt-1])))
+                state=scan(due)
+            state=scan(self.now+86400,phase='history',audit=True)
+            self.assertEqual([3]*4,attempts)
+            self.assertEqual(worker.PAUSED_RETRY_AT,state['gaps'][0]['retry_after'])
+            api.known=['3','4']
+            state=scan(self.now+86400,phase='history',audit=True)
+        self.assertEqual([],state['gaps'])
+        self.assertEqual([4],imap.fetched)
+
+    def test_oversized_original_skips_body_and_byte_budget_leaves_next_uid_unread(self):
+        api=API()
+        imap=IMAP([3,4,5])
+        imap.sizes[3]=worker.ORIGINAL_LIMIT+1
+        first=worker.collect_folder(imap,api,self.account,self.inbox,self.state,phase='incoming',
+                                    byte_budget=len(imap.raw))
+        self.assertEqual([4],imap.fetched)
+        self.assertEqual(4,first['last_uid'])
+        self.assertTrue(first['new_pending'])
+        self.assertEqual('size',first['gaps'][0]['reason'])
+        self.assertEqual(worker.PAUSED_RETRY_AT,first['gaps'][0]['retry_after'])
+        latest=worker.collect_folder(imap,api,self.account,self.inbox,first,phase='incoming',
+                                     byte_budget=len(imap.raw))
+        self.assertEqual([4,5],imap.fetched)
+        self.assertEqual(5,latest['last_uid'])
+
+    def test_retired_ingest_stops_batch_and_resumes_from_exact_receipt(self):
+        api=API()
+        imap=IMAP([3,4])
+        invoke=api.call
+        def retired(path,body=None):
+            if path.endswith('/ingest'):
+                raise urllib.error.HTTPError('http://archive.test/internal/product/ingest',410,'gone',{},None)
+            return invoke(path,body)
+        api.call=retired
+        with self.assertRaises(worker.ArchiveUnavailable):
+            worker.collect_folder(imap,api,self.account,self.inbox,self.state,phase='incoming')
+        self.assertEqual([3],imap.fetched)
+        state=api.states[-1]
+        self.assertEqual(2,state['last_uid'])
+        self.assertEqual('archive',state['gaps'][0]['reason'])
+        api.call=invoke
+        api.known=['3']
+        state=worker.collect_folder(imap,api,self.account,self.inbox,state,phase='incoming')
+        self.assertEqual([3,4],imap.fetched)
+        self.assertEqual(4,state['last_uid'])
+        self.assertEqual([],state['gaps'])
+
+    def test_directory_failure_and_held_coverage_do_not_run_on_short_intervals(self):
+        snapshot={
+            'inventories':[{'checked_at':self.stamp(),'folders_json':'[]'}],
+            'sources':[{**self.state,'backfill_cursor':2,'checked_at':self.stamp(),
+                         'gaps_json':json.dumps([{'uid':'1','validity':'42','historical':True,
+                                                  'retry_after':worker.PAUSED_RETRY_AT}])},
+                        {'folder':'Archive','checked_at':self.stamp(-600)}],
+            'audits':[{'folder':'INBOX','checked_at':self.stamp(-950),'missing_json':'["1"]'},
+                       {'folder':'Archive','checked_at':self.stamp(-600),'error':'source_folder_unavailable'}],
+        }
+        self.assertIsNone(worker.background_work(self.config,self.account,snapshot,0,self.now))
+        snapshot['audits'][1]['checked_at']=self.stamp(-901)
+        self.assertEqual(('folder',self.archive,True),worker.background_work(self.config,self.account,snapshot,0,self.now))
+
+    def test_shared_archive_cooldown_uses_one_bodyless_probe_before_new_work(self):
+        class Clock:
+            now=1
+            done=False
+            def is_set(self):
+                return self.done or self.now>950
+            def wait(self,_):
+                self.now+=1
+                threading.Event().wait(.001)
+        clock=Clock()
+        events=[]
+        class Ingest:
+            def call(self,path,body=None):
+                self_call=(path,body)
+                events.append(('probe',clock.now,self_call))
+                raise urllib.error.HTTPError('http://archive.test/internal/product/ingest',413,'fixture',{},None)
+        def run_pass(context,account,kind,last_history,report):
+            events.append(('work',clock.now,account['id']))
+            if len(events)==1:
+                return {'state':'archive_unavailable','action':'ingest','retired':True}
+            clock.done=True
+            return {'state':'ok'}
+        other={'id':'two','imap':{'host':'another.test'}}
+        context=({**self.config,'accounts':[self.account,other]}, {}, Ingest(),None)
+        with patch.object(worker.time,'monotonic',side_effect=lambda:clock.now):
+            worker.run_scheduled(lambda:context,clock,workers=1,report=lambda event:None,run_pass=run_pass)
+        self.assertEqual(['work','probe','work'],[event[0] for event in events])
+        self.assertGreaterEqual(events[1][1]-events[0][1],900)
+        self.assertEqual(('/internal/product/ingest',{}),events[1][2])
 
     def test_slow_account_cannot_stop_others_or_overlap_its_own_pass(self):
         stop=threading.Event()
