@@ -44,6 +44,8 @@ export async function sourceAPI(request,store,config,{secrets,runJobs=async()=>[
       if(old?.validity===body.validity&&(body.last_uid<old.last_uid||body.backfill_cursor<old.backfill_cursor))return json({error:'stale_source_cursor'},409);
       const previous=JSON.parse(old?.gaps_json||'[]'),gaps=body.gaps??previous;
       if(!Array.isArray(gaps)||gaps.length>1000||gaps.some(g=>!g||typeof g.uid!=='string'||!/^\d+$/.test(g.uid)||typeof g.validity!=='string'||!/^\d+$/.test(g.validity)||typeof g.historical!=='boolean'||!Number.isSafeInteger(g.retry_after)||g.retry_after<0)||new Set(gaps.map(g=>g.validity+':'+g.uid)).size!==gaps.length)return json({error:'source_gaps_invalid'},400);
+      if(gaps.some(g=>('attempts' in g&&(!Number.isSafeInteger(g.attempts)||g.attempts<1))
+                     ||('reason' in g&&!['original','size','archive'].includes(g.reason))))return json({error:'source_gaps_invalid'},400);
       // A cursor may pass an unavailable original only with a durable gap.
       // Closing a gap requires either a verified original or an explicit, exact discard.
       for(const gap of previous){

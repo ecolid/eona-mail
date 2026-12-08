@@ -2176,6 +2176,26 @@
         {
           "file": "product/test-imap.py",
           "name": "test_slow_account_cannot_stop_others_or_overlap_its_own_pass"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_original_failure_stops_after_four_attempts_and_accepts_exact_proof"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_oversized_original_skips_body_and_byte_budget_leaves_next_uid_unread"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_retired_ingest_stops_batch_and_resumes_from_exact_receipt"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_directory_failure_and_held_coverage_do_not_run_on_short_intervals"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_shared_archive_cooldown_uses_one_bodyless_probe_before_new_work"
         }
       ]
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Portable read-only IMAP ingestion. All Mail writes go through typed API routes."""
-import argparse,base64,imaplib,json,os,pathlib,re,ssl,urllib.request,urllib.parse,importlib.util,tempfile,time,email.utils,datetime
+import argparse,base64,imaplib,json,os,pathlib,re,ssl,urllib.error,urllib.request,urllib.parse,importlib.util,tempfile,time,email.utils,datetime
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -11,6 +11,49 @@ inventory_spec=importlib.util.spec_from_file_location('mail_source_inventory',pa
 gmail_spec=importlib.util.spec_from_file_location('mail_gmail_metadata',pathlib.Path(__file__).with_name('gmail.py'));gmail=importlib.util.module_from_spec(gmail_spec);gmail_spec.loader.exec_module(gmail)
 
 raw_spec=importlib.util.spec_from_file_location('mail_original_reader',pathlib.Path(__file__).parent/'sync/sent.py');original_reader=importlib.util.module_from_spec(raw_spec);raw_spec.loader.exec_module(original_reader)
+
+ORIGINAL_LIMIT = 50 * 1024 * 1024  # product/store.mjs accepts at most 50 MiB
+TURN_BYTE_BUDGET = 64 * 1024 * 1024
+ORIGINAL_RETRY_DELAYS = (5 * 60, 30 * 60, 2 * 60 * 60)
+PAUSED_RETRY_AT = 253402300799  # Also holds the UID on rollback to older readers.
+ARCHIVE_RETRY_DELAYS = (60, 5 * 60, 15 * 60, 60 * 60)
+
+
+class OriginalTooLarge(RuntimeError):
+    pass
+
+
+class TurnBudgetUsed(RuntimeError):
+    pass
+
+
+class ArchiveUnavailable(RuntimeError):
+    def __init__(self,action,error):
+        super().__init__('source_archive_unavailable')
+        self.action=action
+        self.retired=isinstance(error,urllib.error.HTTPError) and error.code in (401,403,404,410)
+        if isinstance(error,urllib.error.HTTPError):
+            error.close()
+
+
+def archive_unavailable(error):
+    if isinstance(error,urllib.error.HTTPError):
+        return error.code in (401,403,404,408,410,425,429) or error.code>=500
+    return isinstance(error,(OSError,urllib.error.URLError))
+
+
+def rejected_original(error):
+    if error.code in (400,413,422):
+        return True
+    if error.code==409 and error.fp:
+        try:
+            reason=json.loads(error.read(512)).get('error')
+        except (OSError,AttributeError,ValueError):
+            return False
+        return reason in ('product_raw_size_invalid','product_source_identity_changed',
+                          'product_source_uid_invalid','product_source_date_unavailable')
+    return False
+
 
 def secret(values, name):
     value=os.environ.get(name) or values.get(name)
@@ -28,14 +71,30 @@ class API:
         # These destinations are administrator configuration; redirects cannot forward credentials.
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self,*args):return None
-        with urllib.request.build_opener(NoRedirect).open(request,timeout=90) as response:return json.load(response)
+        timeout=90 if path in ('/internal/product/ingest','/internal/product/source-coverage') else 10
+        with urllib.request.build_opener(NoRedirect).open(request,timeout=timeout) as response:return json.load(response)
 
 def uids(client,start,end='*'):
     status,values=client.uid('search',None,'UID',f'{start}:{end}')
     if status!='OK':raise ValueError('source_search_failed')
     return sorted({int(x) for x in (values[0] or b'').split() if int(x)>=start and (end=='*' or int(x)<=end)})
 
-def read_original(client,uid,gmail_metadata=False):
+def read_original(client,uid,gmail_metadata=False,*,remaining_bytes=None):
+    if remaining_bytes is not None:
+        if remaining_bytes<=0:
+            raise TurnBudgetUsed()
+        status,parts=client.uid('fetch',str(uid),'(UID RFC822.SIZE)')
+        protocol.check_fetch_quota(status,parts)
+        metadata=b' '.join(p for p in parts or [] if isinstance(p,bytes))
+        size=re.search(rb'\bRFC822\.SIZE\s+(\d+)',metadata)
+        identity=re.search(rb'\bUID\s+(\d+)',metadata)
+        if status!='OK' or not size or not identity or int(identity[1])!=uid:
+            raise RuntimeError('source_original_unavailable')
+        declared=int(size[1])
+        if declared>ORIGINAL_LIMIT:
+            raise OriginalTooLarge()
+        if declared>remaining_bytes:
+            raise TurnBudgetUsed()
     attributes='UID FLAGS INTERNALDATE'+(' X-GM-MSGID X-GM-LABELS' if gmail_metadata else '')
     status,parts=client.uid('fetch',str(uid),'('+attributes+' BODY.PEEK[])')
     protocol.check_fetch_quota(status,parts)
@@ -46,19 +105,22 @@ def read_original(client,uid,gmail_metadata=False):
     elif not records or (len(records)==1 and records[0][1]==b''):
         try:
             with tempfile.TemporaryDirectory(prefix='mail-source-') as directory:
-                path=original_reader.fetch_raw(client,uid,directory);raw=path.read_bytes()
+                path=original_reader.fetch_raw(client,uid,directory,limit=ORIGINAL_LIMIT,
+                                               check_fetch=protocol.check_fetch_quota);raw=path.read_bytes()
         except RuntimeError as error:
-            if str(error) not in ['sent_body_incomplete','sent_literal_incomplete','sent_body_changed','sent_size_missing','sent_original_too_large']:raise
+            if str(error)=='sent_original_too_large':raise OriginalTooLarge() from error
+            if str(error) not in ['sent_body_incomplete','sent_literal_incomplete','sent_body_changed','sent_size_missing']:raise
             raise RuntimeError('source_original_unavailable') from error
         flags_status,flags_parts=client.uid('fetch',str(uid),'('+attributes+')')
         header=b' '.join(p for p in flags_parts or [] if isinstance(p,bytes))
         if flags_status!='OK':raise ValueError('source_flags_failed')
     else:raise ValueError('source_fetch_ambiguous')
     if not raw:raise RuntimeError('source_original_unavailable')
+    if len(raw)>ORIGINAL_LIMIT:raise OriginalTooLarge()
     if not re.search(rb'\bUID\s+'+str(uid).encode()+rb'\b',header):raise ValueError('source_uid_mismatch')
     return header,raw
 
-def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False,*,phase='all'):
+def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False,*,phase='all',byte_budget=None):
     if phase not in ('all','incoming','history'):
         raise ValueError('source_phase_invalid')
     incoming=phase!='history'
@@ -66,9 +128,14 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
     old=previous or {}
     gaps=json.loads(old.get('gaps_json','[]')) if 'gaps' not in old else [dict(g) for g in old['gaps']]
     state={'account':account['id'],'folder':folder['name'],'validity':old.get('validity',''),'last_uid':old.get('last_uid',0),'backfill_cursor':old.get('backfill_cursor',0),'backfill_until':old.get('backfill_until',0),'state':'error','gaps':gaps}
+    new_uids=[]
     def save():
         state['state']='error' if state['gaps'] else 'backfilling' if state['backfill_cursor']<state['backfill_until'] else 'ok'
         api.call('/internal/product/source-status',state)
+    def incoming_result():
+        pending=any(uid>state['last_uid'] for uid in new_uids) or any(
+            gap['validity']==state['validity'] and not gap['historical'] for gap in state['gaps'])
+        return {**state,'new_pending':pending}
     try:
         status,_=client.select('"'+protocol.modified_utf7(folder['name']).replace('\\','\\\\').replace('"','\\"')+'"',readonly=True)
         if status!='OK':raise ValueError('source_folder_unavailable')
@@ -86,6 +153,7 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
         def coverage():return api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],'wire_folder':protocol.modified_utf7(folder['name']),'validity':validity,'uids':[str(uid) for uid in coverage_uids]})
         missing=coverage()['missing'] if audit else []
         attempted=set()
+        active_gaps={int(gap['uid']):gap for gap in state['gaps'] if gap['validity']==validity}
         new_uids=uids(client,state['last_uid']+1) if incoming else []
         groups=[(False,new_uids[:limit])]
         if history and state['backfill_cursor']<state['backfill_until']:
@@ -95,53 +163,120 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
                 return set()
             result=api.call('/internal/product/known-copies',{'account':account['id'],'folder':folder['name'],'validity':validity,'uids':[str(x) for x in items]})
             return set(result['uids']).union(result.get('discarded',[]))
+        def settled(uid):
+            gap=active_gaps.pop(uid,None)
+            if gap is not None:
+                state['gaps'].remove(gap)
+        def defer(uid,historical,reason,permanent=False):
+            gap=active_gaps.get(uid)
+            if gap is None:
+                if len(state['gaps'])>=1000:raise ValueError('source_gap_capacity')
+                gap={'uid':str(uid),'validity':validity,'historical':historical}
+                state['gaps'].append(gap)
+                active_gaps[uid]=gap
+            attempts=gap.get('attempts',0)+1
+            paused=permanent or attempts>len(ORIGINAL_RETRY_DELAYS)
+            gap.update(attempts=attempts,reason=reason,retry_after=PAUSED_RETRY_AT if paused
+                       else int(time.time())+ORIGINAL_RETRY_DELAYS[attempts-1])
+
         def receive(uid,historical):
+            nonlocal byte_budget
             attempted.add(uid)
-            try:header,raw=read_original(client,uid,True) if account.get('imap',{}).get('provider')=='gmail' else read_original(client,uid)
+            gmail_args=(True,) if account.get('imap',{}).get('provider')=='gmail' else ()
+            budget={} if byte_budget is None else {'remaining_bytes':byte_budget}
+            try:header,raw=read_original(client,uid,*gmail_args,**budget)
+            except OriginalTooLarge:
+                defer(uid,historical,'size',permanent=True)
+                return False
+            except (OSError,imaplib.IMAP4.abort):
+                defer(uid,historical,'original')
+                save()
+                raise
             except RuntimeError as error:
                 if str(error)!='source_original_unavailable':raise
-                gap=next((g for g in state['gaps'] if g['uid']==str(uid) and g['validity']==validity),None)
-                if gap is None:
-                    if len(state['gaps'])>=1000:raise ValueError('source_gap_capacity')
-                    gap={'uid':str(uid),'validity':validity,'historical':historical,'retry_after':0};state['gaps'].append(gap)
-                gap['retry_after']=int(time.time())+300
+                defer(uid,historical,'original')
                 return False
+            except ValueError as error:
+                if str(error) not in ('source_fetch_failed','source_fetch_ambiguous','source_uid_mismatch','source_flags_failed'):
+                    raise
+                defer(uid,historical,'original')
+                return False
+            if byte_budget is not None:
+                byte_budget-=len(raw)
             date=re.search(rb'\bINTERNALDATE\s+"([^"]+)"',header)
-            internal_date=email.utils.parsedate_to_datetime(date[1].decode('ascii')).astimezone(datetime.timezone.utc).isoformat() if date else None
+            try:
+                internal_date=email.utils.parsedate_to_datetime(date[1].decode('ascii')).astimezone(datetime.timezone.utc).isoformat() if date else None
+            except (ValueError,OverflowError):
+                defer(uid,historical,'original')
+                return False
             source={'account':account['id'],'folder':folder['name'],'validity':validity,'uid':str(uid),'kind':folder['kind'],'historical':historical,'seen':b'\\Seen' in header,'internal_date':internal_date}
             if account.get('imap',{}).get('provider')=='gmail':source['gmail']=gmail.metadata(header,inventory.decode_folder)
-            api.call('/internal/product/ingest',{'raw_base64':base64.b64encode(raw).decode(),'source':source})
-            state['gaps']=[g for g in state['gaps'] if not (g['uid']==str(uid) and g['validity']==validity)]
+            if len(raw)<20:
+                defer(uid,historical,'size',permanent=True)
+                return False
+            try:
+                api.call('/internal/product/ingest',{'raw_base64':base64.b64encode(raw).decode(),'source':source})
+            except ArchiveUnavailable:
+                defer(uid,historical,'archive')
+                save()  # Hold the exact UID before aborting the rest of a failed batch.
+                raise
+            except urllib.error.HTTPError as error:
+                if rejected_original(error):
+                    error.close()
+                    defer(uid,historical,'archive',permanent=True)
+                    return False
+                # The API uses 409 for unresolved ingest failures, including
+                # storage and receipt errors. Stop this turn after one write.
+                if archive_unavailable(error) or error.code==409:
+                    defer(uid,historical,'archive')
+                    save()
+                    raise ArchiveUnavailable('ingest',error) from error
+                raise
+            settled(uid)
             return True
         for historical,items in groups:
             completed=handled(items)
             for uid in items:
-                received=str(uid) in completed or receive(uid,historical)
+                if str(uid) in completed:
+                    settled(uid)
+                    received=True
+                elif uid in active_gaps and active_gaps[uid]['retry_after']>time.time():
+                    received=False  # A previous archive failure may precede this cursor.
+                else:
+                    received=receive(uid,historical)
                 state['backfill_cursor' if historical else 'last_uid']=uid
                 if not received:save()  # Gap and scan cursor commit atomically before continuing.
         # A full UID set is cheap; only missing originals are fetched. This also
         # finds interior gaps behind a previously completed high-water cursor.
-        interior=(int(x) for x in missing if int(x)<=state['last_uid'] and int(x) not in attempted)
+        interior=(int(x) for x in missing if int(x)<=state['last_uid']
+                  and int(x) not in attempted and int(x) not in active_gaps)
         for uid in islice(interior,limit):
-            gap=next((g for g in state['gaps'] if g['uid']==str(uid) and g['validity']==validity),None)
-            if gap and (gap['retry_after']>time.time() or not gap['historical']):
-                continue
             if not receive(uid,True):save()
         # New arrivals and historical progress cannot be starved by a broken old UID.
         retry=sorted((g for g in state['gaps'] if g['validity']==validity
-                      and g['retry_after']<=time.time() and (history if g['historical'] else incoming)),
+                      and g['retry_after']<=time.time() and int(g['uid']) not in attempted
+                      and (history if g['historical'] else incoming)),
                      key=lambda g:g['retry_after'])[:5]
         completed=handled([int(g['uid']) for g in retry])
         for gap in retry:
-            if gap['uid'] in completed:state['gaps']=[g for g in state['gaps'] if g is not gap]
-            else:receive(int(gap['uid']),gap['historical'])
+            if gap['uid'] in completed:settled(int(gap['uid']))
+            elif not receive(int(gap['uid']),gap['historical']):save()
+        if audit:
+            held=[uid for uid,gap in active_gaps.items() if gap['retry_after']>time.time()]
+            for start in range(0,len(held),100):
+                for uid in handled(held[start:start+100]):
+                    settled(int(uid))
         if history and state['backfill_cursor']<state['backfill_until'] and not uids(client,state['backfill_cursor']+1,state['backfill_until']):state['backfill_cursor']=state['backfill_until']
         save()
         if audit:coverage()
         if phase=='incoming':
-            pending=len(new_uids)>limit or any(g['validity']==validity and not g['historical'] for g in state['gaps'])
-            return {**state,'new_pending':pending}
+            return incoming_result()
         return state
+    except TurnBudgetUsed:
+        save()
+        return incoming_result() if phase=='incoming' else state
+    except ArchiveUnavailable:
+        raise
     except Exception as error:
         if isinstance(error,protocol.SourceQuotaError):state['error']=protocol.SOURCE_QUOTA_ERROR
         state['state']='error';api.call('/internal/product/source-status',state);raise
@@ -190,6 +325,8 @@ def run_once(config,credentials,api,connect=imaplib.IMAP4_SSL):
                             audit_workspace_folder(client,api,account,folder)
                         continue
                     state=collect_folder(client,api,account,folder,previous.get((account['id'],folder['name'])),audit=audit);results.append({'account':account['id'],'folder':folder['name'],'state':state['state']})
+                except ArchiveUnavailable:
+                    raise
                 except protocol.SourceQuotaError:
                     api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],'error':protocol.SOURCE_QUOTA_ERROR})
                     results.append({'account':account['id'],'folder':folder['name'],'state':'error','error':protocol.SOURCE_QUOTA_ERROR})
@@ -197,6 +334,8 @@ def run_once(config,credentials,api,connect=imaplib.IMAP4_SSL):
                 except Exception:
                     api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],'error':'source_folder_unavailable'})
                     results.append({'account':account['id'],'folder':folder['name'],'state':'error'})
+        except ArchiveUnavailable:
+            raise
         except Exception:
             api.call('/internal/product/source-inventory',{'account':account['id'],'state':'error','folders':[]})
             for folder in settings['folders']:
@@ -220,9 +359,10 @@ OTHER_FOLDER_INTERVAL = 3 * 60
 INBOX_AUDIT_INTERVAL = 30 * 60
 OTHER_AUDIT_INTERVAL = 60 * 60
 HISTORY_INTERVAL = 15 * 60
-AUDIT_RETRY_INTERVAL = 5 * 60
+AUDIT_RETRY_INTERVAL = 15 * 60
 BACKGROUND_INTERVAL = 60
 BACKGROUND_LIMIT = 10
+INCOMING_LIMIT = 20
 
 
 def source_timestamp(row):
@@ -256,10 +396,13 @@ def background_work(config,account,snapshot,last_history,now):
         inbox=folder['kind']=='inbox'
         mirrored=workspace_owned_folder(config,account,folder)
         interval=INBOX_AUDIT_INTERVAL if inbox else OTHER_AUDIT_INTERVAL
-        if audit.get('error') or json.loads(audit.get('missing_json','[]')):
+        unavailable=bool(audit.get('error'))
+        unavailable_uids={g['uid'] for g in json.loads(state.get('gaps_json','[]'))
+                          if g['validity']==state.get('validity') and (g['retry_after']>now or (inbox and not g['historical']))}
+        if unavailable or any(uid not in unavailable_uids for uid in json.loads(audit.get('missing_json','[]'))):
             interval=AUDIT_RETRY_INTERVAL
         audit_due=source_timestamp(audit)+interval
-        if mirrored:
+        if mirrored or unavailable:
             work_due=audit_due
         elif not inbox:
             work_due=min(audit_due,source_timestamp(state)+OTHER_FOLDER_INTERVAL)
@@ -305,7 +448,31 @@ class ScheduledAPI:
     def call(self,path,body=None):
         action=path.split('?',1)[0].rsplit('/',1)[-1]
         with source_phase(self.report,self.account,'archive_'+action):
-            return self.api.call(path,body)
+            try:
+                return self.api.call(path,body)
+            except (OSError,urllib.error.URLError) as error:
+                if not archive_unavailable(error):
+                    raise
+                raise ArchiveUnavailable(action,error) from error
+
+
+def archive_result(error):
+    return {'state':'archive_unavailable','action':error.action,'retired':error.retired}
+
+
+def probe_ingest(api):
+    # The existing authenticated endpoint rejects missing bodies before parsing
+    # or archiving anything. This is only used while recovering from an error.
+    try:
+        api.call('/internal/product/ingest',{})
+    except urllib.error.HTTPError as error:
+        if error.code==413:
+            error.close()
+            return
+        raise ArchiveUnavailable('ingest',error) from error
+    except OSError as error:
+        raise ArchiveUnavailable('ingest',error) from error
+    raise ArchiveUnavailable('ingest',None)
 
 
 def scheduled_source_pass(context,account,kind,last_history,report):
@@ -319,7 +486,10 @@ def scheduled_source_pass(context,account,kind,last_history,report):
             return {'state':'idle'}
         result=run_once({**config,'accounts':[account]},credentials,api,connect=connect)
         return {'state':'error' if any(row['state']=='error' for row in result) else 'ok'}
-    snapshot=api.call('/internal/product/status?'+urllib.parse.urlencode({'account':key}))
+    try:
+        snapshot=api.call('/internal/product/status?'+urllib.parse.urlencode({'account':key}))
+    except ArchiveUnavailable as error:
+        return archive_result(error)
     now=time.time()
     cooling=[source_timestamp(row)+protocol.SOURCE_QUOTA_RETRY_SECONDS
              for row in snapshot['sources']+snapshot['polls']
@@ -344,7 +514,8 @@ def scheduled_source_pass(context,account,kind,last_history,report):
                 api.call('/internal/product/source-inventory',{'account':key,'state':'connected','folders':found,'scheduled':True})
         elif task=='incoming':
             with source_phase(report,key,task,folder):
-                result=collect_folder(client,api,account,folder,old,phase='incoming')
+                result=collect_folder(client,api,account,folder,old,limit=INCOMING_LIMIT,
+                                      phase='incoming',byte_budget=TURN_BYTE_BUDGET)
                 error='source_new_pending' if result['new_pending'] else ''
                 api.call('/internal/product/source-poll',{'account':key,'folder':folder['name'],'error':error})
                 return {'state':'pending' if error else 'ok'}
@@ -354,8 +525,11 @@ def scheduled_source_pass(context,account,kind,last_history,report):
         else:
             with source_phase(report,key,'coverage' if audit else 'folder',folder):
                 phase='history' if folder['kind']=='inbox' else 'all'
-                collect_folder(client,api,account,folder,old,limit=BACKGROUND_LIMIT,audit=audit,phase=phase)
+                collect_folder(client,api,account,folder,old,limit=BACKGROUND_LIMIT,audit=audit,
+                               phase=phase,byte_budget=TURN_BYTE_BUDGET)
         return {'state':'ok','history':bool(folder and folder['kind']=='inbox')}
+    except ArchiveUnavailable as error:
+        return archive_result(error)
     except protocol.SourceQuotaError:
         api.call('/internal/product/source-poll',{'account':key,'folder':inbox['name'],'error':protocol.SOURCE_QUOTA_ERROR})
         return {'state':'cooldown','retry':protocol.SOURCE_QUOTA_RETRY_SECONDS}
@@ -387,6 +561,19 @@ def run_scheduled(load_context,stop,interval=30,workers=SOURCE_WORKERS,report=pr
     failed=Counter()
     context=None
     reload_at=0
+    archive_failed=0
+    archive_retry_at=0
+    archive_blocked_at=0
+    archive_action=''
+
+    def run(context,account,kind,last_history,probe):
+        if probe=='ingest':
+            try:
+                probe_ingest(context[2])
+            except ArchiveUnavailable as error:
+                return archive_result(error)
+        return run_pass(context,account,kind,last_history,report)
+
     with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='mail-source') as pool:
         while not stop.is_set():
             now=time.monotonic()
@@ -405,6 +592,8 @@ def run_scheduled(load_context,stop,interval=30,workers=SOURCE_WORKERS,report=pr
                 del in_flight[key]
                 try:
                     result=future.result()
+                except ArchiveUnavailable as error:
+                    result=archive_result(error)
                 except Exception as error:
                     result={'state':'error'}
                     report({'event':'mail_source_phase','account':key,'phase':kind,'outcome':type(error).__name__})
@@ -414,16 +603,32 @@ def run_scheduled(load_context,stop,interval=30,workers=SOURCE_WORKERS,report=pr
                 if state!='idle':
                     report({'event':'mail_source_pass','account':key,'kind':kind,'state':state,
                             'seconds':round(now-started,3)})
+                if state=='archive_unavailable':
+                    if started>=archive_blocked_at:
+                        archive_failed+=1
+                        archive_action=result['action']
+                        archive_blocked_at=now
+                        delay=ARCHIVE_RETRY_DELAYS[min(archive_failed,len(ARCHIVE_RETRY_DELAYS))-1]
+                        if result['retired']:
+                            delay=max(delay,15*60)
+                        archive_retry_at=now+delay
+                        report({'event':'mail_source_archive_retry','action':archive_action,'retry_seconds':delay})
+                elif archive_failed and started>=archive_retry_at:
+                    archive_failed=0
+                    archive_action=''
                 if state=='cooldown':
                     due=now+max(1,result['retry'])
                     inbox_due[key]=background_due[key]=due
                 elif kind=='incoming':
                     failed[key]=failed[key]+1 if state=='error' else 0
-                    retry=min(interval*2**min(failed[key],3),240) if failed[key] else interval
+                    retry=min(interval*2**min(failed[key],5),900) if failed[key] else interval
                     inbox_due[key]=max(now+1,started+retry)
+                    if failed[key]:
+                        background_due[key]=max(background_due.get(key,0),inbox_due[key])
                 else:
                     background_due[key]=now+BACKGROUND_INTERVAL
-            if context and len(in_flight)<workers:
+            probe=archive_action if archive_failed else ''
+            if context and len(in_flight)<workers and (not probe or (now>=archive_retry_at and not in_flight)):
                 accounts=[a for a in context[0]['accounts'] if a.get('imap')]
                 hosts=Counter(value[3] for value in in_flight.values())
                 background_busy=any(value[1]=='background' for value in in_flight.values())
@@ -433,11 +638,11 @@ def run_scheduled(load_context,stop,interval=30,workers=SOURCE_WORKERS,report=pr
                     for account in sorted(accounts,key=lambda a:dues.get(a['id'],0)):
                         key=account['id']
                         host=account['imap']['host'].lower()
-                        if key in in_flight or dues.get(key,0)>now or hosts[host]>=SOURCE_HOST_WORKERS:
+                        if key in in_flight or dues.get(key,0)>now or hosts[host]>=SOURCE_HOST_WORKERS or (kind=='background' and failed[key]):
                             continue
-                        if len(in_flight)>=workers:
+                        if len(in_flight)>=(1 if probe else workers):
                             break
-                        future=pool.submit(run_pass,context,account,kind,last_history.get(key,0),report)
+                        future=pool.submit(run,context,account,kind,last_history.get(key,0),probe)
                         in_flight[key]=(future,kind,now,host)
                         hosts[host]+=1
                         if kind=='background':
