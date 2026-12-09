@@ -9,14 +9,14 @@ test('coverage remains unknown before inventory; new folders are discovered and 
  const folders=[{name:'INBOX',kind:'inbox'},{name:'项目/归档',kind:'archive'},{name:'Junk',kind:'junk'}];
  await sourceHealthAPI('/internal/product/source-inventory',{account:'one',state:'connected',folders},store,config,options);
  let health=await sourceHealth(store.db,config,options);assert.equal(health.accounts[0].folders.length,3);assert.equal(health.accounts[0].coverage,'stale');
- for(const f of folders)await sourceHealthAPI('/internal/product/source-coverage',{account:'one',folder:f.name,validity:'1',uids:f.name==='INBOX'?['1']:[]},store,config,options);
+ for(const f of folders)await sourceHealthAPI('/internal/product/source-coverage',{account:'one',folder:f.name,validity:'1',uids:f.name==='INBOX'?['1']:[],selected_count:Number(f.name==='INBOX')},store,config,options);
  health=await sourceHealth(store.db,config,options);assert.equal(health.accounts[0].connection,'connected');assert.equal(health.accounts[0].coverage,'incomplete');assert.equal(health.accounts[0].folders[0].missing_count,1);
- time+=300001;health=await sourceHealth(store.db,config,options);assert.equal(health.accounts[0].connection,'stale');assert.equal(health.accounts[0].coverage,'stale');
+ time+=300001;health=await sourceHealth(store.db,config,options);assert.equal(health.accounts[0].connection,'stale');assert.equal(health.accounts[0].coverage,'stale');assert.equal(health.accounts[0].folders[0].missing_count,null);
 });
 test('failed LIST retains known folders and last success; failed folder cannot report empty/complete',async t=>{
  const {store,config}=await fixture(t),folders=[{name:'INBOX',kind:'inbox'},{name:'Projects',kind:'archive'}];
  await sourceHealthAPI('/internal/product/source-inventory',{account:'one',state:'connected',folders},store,config);
- for(const f of folders)await sourceHealthAPI('/internal/product/source-coverage',{account:'one',folder:f.name,validity:'1',uids:[]},store,config);
+ for(const f of folders)await sourceHealthAPI('/internal/product/source-coverage',{account:'one',folder:f.name,validity:'1',uids:[],selected_count:0},store,config);
  assert.equal((await sourceHealth(store.db,config)).accounts[0].coverage,'complete');
  await sourceHealthAPI('/internal/product/source-coverage',{account:'one',folder:'Projects',error:'source_folder_unavailable'},store,config);
  assert.equal((await sourceHealth(store.db,config)).accounts[0].coverage,'error');
@@ -32,11 +32,11 @@ test('discovery does not expand a configured-only account or accept invented wri
 test('UIDVALIDITY changes and a removed directory cannot erase an unresolved original',async t=>{
  const {store,config}=await fixture(t),folders=[...account.imap.folders,{name:'Old project',kind:'archive'}];
  await sourceHealthAPI('/internal/product/source-inventory',{account:'one',state:'connected',folders},store,config);
- await store.db.prepare('INSERT INTO product_source_status(account,folder,validity,last_uid,backfill_cursor,backfill_until,state,gaps_json,checked_at) VALUES(?,?,?,?,?,?,?,?,?)').bind('one','Old project','old',9,9,9,'error',JSON.stringify([{uid:'9',validity:'old',historical:true,retry_after:0}]),new Date().toISOString()).run();
- for(const f of folders)await sourceHealthAPI('/internal/product/source-coverage',{account:'one',folder:f.name,validity:'2',uids:[]},store,config);
- let h=(await sourceHealth(store.db,config)).accounts[0];assert.equal(h.coverage,'incomplete');assert.equal(h.folders[1].missing_count,1);
+ await store.db.prepare('INSERT INTO product_source_status(account,folder,validity,last_uid,backfill_cursor,backfill_until,state,gaps_json,checked_at) VALUES(?,?,?,?,?,?,?,?,?)').bind('one','Old project','2',9,9,9,'error',JSON.stringify([{uid:'9',validity:'1',historical:true,retry_after:0}]),new Date().toISOString()).run();
+ for(const f of folders)await sourceHealthAPI('/internal/product/source-coverage',{account:'one',folder:f.name,validity:'2',uids:[],selected_count:0},store,config);
+ let h=(await sourceHealth(store.db,config)).accounts[0];assert.equal(h.coverage,'pending');assert.equal(h.folders[1].missing_count,0);assert.equal(h.folders[1].pending_count,1);
  await sourceHealthAPI('/internal/product/source-inventory',{account:'one',state:'connected',folders:account.imap.folders},store,config);
- h=(await sourceHealth(store.db,config)).accounts[0];assert.equal(h.coverage,'incomplete');assert.equal(h.folders[1].error,'source_directory_removed');assert.equal(h.folders[1].missing_count,1);
+ h=(await sourceHealth(store.db,config)).accounts[0];assert.equal(h.coverage,'pending');assert.equal(h.folders[1].error,'source_directory_removed');assert.equal(h.folders[1].missing_count,null);assert.equal(h.folders[1].pending_count,1);
 });
 
 test('scheduled inbox freshness is independent of full coverage and rolls back to legacy evidence',async t=>{
@@ -46,7 +46,7 @@ test('scheduled inbox freshness is independent of full coverage and rolls back t
  const catalog={account:'one',state:'connected',folders:account.imap.folders};
  const read=async()=>(await sourceHealth(store.db,config,options)).accounts[0];
  await sourceHealthAPI('/internal/product/source-inventory',{...catalog,scheduled:true},store,config,options);
- await sourceHealthAPI('/internal/product/source-coverage',{...inbox,validity:'1',uids:[]},store,config,options);
+ await sourceHealthAPI('/internal/product/source-coverage',{...inbox,validity:'1',uids:[],selected_count:0},store,config,options);
  await sourceHealthAPI('/internal/product/source-poll',{...inbox,error:''},store,config,options);
  const first=await read();
  assert.equal(first.folders[0].poll.state,'ok');
@@ -86,7 +86,10 @@ test('validated source membership closes an index discrepancy without closing a 
 
  const checks=[{uid:'7',indexed:true},{uid:'8',indexed:true},{uid:'9',indexed:false}];
  const mismatched=await post('source-coverage',{...scope,uids:['8'],selected_count:2,index_checks:checks});
- assert.equal((await mismatched.json()).membership,undefined);
+ assert.equal(mismatched.status,400);
+ assert.equal((await mismatched.json()).error,'source_inventory_unverified');
+ const unknown=(await sourceHealth(store.db,config,options)).accounts[0].folders[0];
+ assert.equal(unknown.missing_count,null);assert.equal(unknown.pending_count,3);
  const checked=await post('source-coverage',{...scope,uids:['8'],selected_count:1,index_checks:checks});
  const evidence=await checked.json();
  assert.deepEqual(evidence.membership,{checked_at:time,present:['8'],index_only:['7'],absent:['9']});
@@ -108,4 +111,41 @@ test('validated source membership closes an index discrepancy without closing a 
  assert.equal((await post('source-status',status)).status,200);
  assert.equal((await folder()).index_only_count,undefined);
  assert.equal((await folder()).source_absent_count,undefined);
+});
+
+
+test('reported gaps require a fresh source snapshot and resolve against exact current receipts',async t=>{
+ const {store,config}=await fixture(t);
+ let time=1000000000000;
+ const options={clock:()=>time};
+ const scope={account:'one',folder:'INBOX',validity:'2'};
+ const oldGap={uid:'99',validity:'2',historical:true,retry_after:253402300799,attempts:4};
+ const newGap={...oldGap,uid:'8',validity:'2'};
+ await sourceHealthAPI('/internal/product/source-inventory',{account:'one',state:'connected',folders:account.imap.folders},store,config,options);
+ const add=store.db.prepare('INSERT INTO product_source_status (account,folder,validity,last_uid,backfill_cursor,backfill_until,state,checked_at,gaps_json) VALUES(?,?,?,?,?,?,?,?,?)');
+ await add.bind('one','INBOX','2',100,100,100,'error',new Date(time).toISOString(),JSON.stringify([oldGap,newGap])).run();
+ const verify=body=>sourceHealthAPI('/internal/product/source-coverage',{...scope,...body},store,config,options);
+ const read=async()=>(await sourceHealth(store.db,config,options)).accounts[0].folders[0];
+ await verify({uids:['8']}); // A collector without a checked count cannot publish an exact gap.
+ assert.equal((await read()).missing_count,null);assert.equal((await read()).pending_count,2);
+ time++;
+ await verify({uids:['8'],selected_count:1});
+ assert.equal((await read()).missing_count,1);assert.equal((await read()).pending_count,1);
+ const raw=Buffer.from('From: fixture@example.test\r\nTo: owner@example.test\r\nDate: Sun, 25 Oct 2026 10:00:00 +0000\r\nSubject: Exact receipt\r\n\r\nBody\r\n');
+ await store.ingest(raw,{...scope,uid:'8',kind:'inbox',historical:true,validity:'1'});
+ assert.equal((await read()).missing_count,1);
+ await store.ingest(raw,{...scope,uid:'8',kind:'inbox',historical:true});
+ const archived=await read();
+ assert.deepEqual([archived.archived_count,archived.remote_count,archived.missing_count,archived.pending_count],[1,1,0,1]);
+ assert.equal(archived.state,'pending');
+ time++;
+ await verify({error:'source_folder_unavailable'});
+ const failed=await read();
+ assert.equal(failed.state,'error');assert.equal(failed.verified_at,archived.verified_at);
+ assert.deepEqual([failed.remote_count,failed.archived_count,failed.missing_count,failed.pending_count],[null,null,null,1]);
+ time++;
+ await verify({uids:['8','9'],selected_count:2});
+ assert.equal((await read()).missing_count,1);
+ await store.db.prepare("UPDATE product_source_status SET validity='3' WHERE account='one' AND folder='INBOX'").run();
+ assert.equal((await read()).missing_count,null);
 });

@@ -23,7 +23,7 @@ test('Gmail aggregate-first intake preserves Sent, one logical mail and all orig
  const snapshot=JSON.parse((await store.db.prepare('SELECT payload_json FROM mail_outbox').first()).payload_json);assert.equal(snapshot.attachments.length,1);
  const attachment=await store.db.prepare('SELECT data_base64 FROM mail_assets WHERE id=?').bind(snapshot.attachments[0].id).first();assert.equal(attachment.data_base64,'AAECAw==');
  for(const copy of (await store.db.prepare('SELECT raw_key FROM product_source_copies').all()).results)assert.deepEqual(Buffer.from(await(await store.objects.get(copy.raw_key)).arrayBuffer()),original);
- for(const [folder,uids] of [['All',['1']],['Sent',['7']],['INBOX',[]],['Drafts',[]],['Trash',[]]])await sourceHealthAPI('/internal/product/source-coverage',{account:'google',folder,validity:'1',uids},store,c);
+ for(const [folder,uids] of [['All',['1']],['Sent',['7']],['INBOX',[]],['Drafts',[]],['Trash',[]]])await sourceHealthAPI('/internal/product/source-coverage',{account:'google',folder,validity:'1',uids,selected_count:uids.length},store,c);
  assert.equal((await sourceHealth(store.db,c)).accounts[0].coverage,'complete');assert.equal(publicAccounts(c)[0].send,false);assert.equal(publicAccounts(c)[0].sync,false);
 });
 test('full Gmail sync queues local state, retains full-folder coverage and leaves draft revision ownership to the workspace',async t=>{
