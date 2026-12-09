@@ -20,45 +20,98 @@ export async function sourceFolders(db,account){
  const row=await db.prepare('SELECT folders_json FROM product_source_inventory WHERE account=?').bind(account.id).first();
  return [...new Map([...configured,...JSON.parse(row?.folders_json||'[]')].map(f=>[f.name,f])).values()];
 }
+const identity=({validity,uid})=>validity+':'+uid;
+
+async function exactReceipts(db,account,folder,candidates){
+ if(!candidates.length)return new Map();
+ const unique=[...new Map(candidates.map(item=>[identity(item),item])).values()];
+ const rows=await db.prepare(`WITH candidates AS (
+   SELECT json_extract(value,'$.validity') validity,json_extract(value,'$.uid') uid FROM json_each(?)
+ ) SELECT validity,uid,
+   EXISTS(SELECT 1 FROM product_source_copies p WHERE p.account=? AND p.folder=? AND p.validity=c.validity AND p.uid=c.uid) archived,
+   EXISTS(SELECT 1 FROM product_source_discards d WHERE d.account=? AND d.folder=? AND d.validity=c.validity AND d.uid=c.uid) discarded
+ FROM candidates c`).bind(JSON.stringify(unique),account,folder,account,folder).all();
+ return new Map(rows.results.map(row=>[identity(row),row]));
+}
+
+async function folderCoverage(db,account,folder,{audit,source,proof,poll,now,freshMs}){
+ const verifiedAt=proof?.checked_at;
+ const current=audit&&!audit.error&&verifiedAt===Date.parse(audit.checked_at)
+  &&audit.validity===proof.validity&&(!source?.validity||source.validity===audit.validity)
+  &&now-verifiedAt<freshMs;
+ const gaps=JSON.parse(source?.gaps_json||'[]');
+ const candidates=current?JSON.parse(audit.missing_json).map(uid=>({validity:audit.validity,uid})):[];
+ const retry=unresolvedSourceGaps(gaps);
+ const receipts=await exactReceipts(db,account,folder.name,[...candidates,...retry]);
+ const settled=entry=>{
+  const receipt=receipts.get(identity(entry));
+  return receipt?.archived||receipt?.discarded;
+ };
+ const missing=current?candidates.filter(entry=>!settled(entry)):null;
+ const currentKeys=new Set(candidates.map(identity));
+ const pending=retry.filter(entry=>!currentKeys.has(identity(entry))&&!settled(entry)).length;
+ const archived=candidates.filter(entry=>receipts.get(identity(entry))?.archived).length;
+ const discarded=candidates.filter(entry=>{
+  const receipt=receipts.get(identity(entry));return receipt?.discarded&&!receipt?.archived;
+ }).length;
+ const error=audit?.error||'';
+ const failed=error&&now-Date.parse(audit.checked_at)<freshMs;
+ const result={
+  name:folder.name,kind:folder.kind,
+  state:failed?'error':!current?'stale':missing.length?'incomplete':pending?'pending':'complete',
+  remote_count:current?audit.remote_count-discarded:null,
+  archived_count:current?audit.proven_count+archived:null,
+  missing_count:missing?.length??null,pending_count:pending,
+  checked_at:audit?.checked_at||null,verified_at:verifiedAt?new Date(verifiedAt).toISOString():null,error,
+ };
+ const indexOnly=gaps.filter(entry=>entry.index_only_at&&!currentKeys.has(identity(entry))).length;
+ const absent=gaps.filter(entry=>entry.source_absent_at&&!currentKeys.has(identity(entry))).length;
+ if(indexOnly)result.index_only_count=indexOnly;
+ if(absent)result.source_absent_count=absent;
+ if(poll)result.poll={
+  state:now-Date.parse(poll.checked_at)>=POLL_FRESH_MS?'stale':poll.error?'error':'ok',
+  checked_at:poll.checked_at,last_success:poll.last_success||null,error:poll.error,
+ };
+ return result;
+}
+
 export async function sourceHealth(db,config,{clock=Date.now}={}){
- const inventories=(await db.prepare('SELECT * FROM product_source_inventory').all()).results,audits=(await db.prepare('SELECT * FROM product_source_audit').all()).results,statuses=(await db.prepare('SELECT * FROM product_source_status').all()).results;
+ const inventories=(await db.prepare('SELECT * FROM product_source_inventory').all()).results;
+ const audits=(await db.prepare('SELECT * FROM product_source_audit').all()).results;
+ const statuses=(await db.prepare('SELECT * FROM product_source_status').all()).results;
+ const proofs=(await db.prepare('SELECT account,folder,validity,checked_at FROM product_source_membership').all()).results;
  const polls=(await db.prepare('SELECT * FROM product_source_polls').all()).results;
- const accounts=[];
+ const accounts=[],now=clock();
  for(const account of config.accounts.filter(a=>a.imap)){
-  const inventory=inventories.find(x=>x.account===account.id),folders=await sourceFolders(db,account);
-  const accountPolls=polls.filter(x=>x.account===account.id&&folders.some(f=>f.name===x.folder&&f.kind==='inbox'));
+  const inventory=inventories.find(row=>row.account===account.id),folders=await sourceFolders(db,account);
+  const accountPolls=polls.filter(row=>row.account===account.id&&folders.some(f=>f.name===row.folder&&f.kind==='inbox'));
   const scheduled=accountPolls.length>0;
-  const fresh=!!inventory&&clock()-Date.parse(inventory.checked_at)<(scheduled?SCHEDULED_INVENTORY_FRESH_MS:POLL_FRESH_MS);
-  const orphaned=statuses.filter(s=>s.account===account.id&&!folders.some(f=>f.name===s.folder)&&unresolvedSourceGaps(JSON.parse(s.gaps_json||'[]')).length);
-  const rows=folders.map(f=>{
-   const audit=audits.find(x=>x.account===account.id&&x.folder===f.name);
-   const source=statuses.find(x=>x.account===account.id&&x.folder===f.name);
-   const gaps=JSON.parse(source?.gaps_json||'[]');
-   const pending=unresolvedSourceGaps(gaps);
-   const missing=audit?new Set([...JSON.parse(audit.missing_json).map(uid=>audit.validity+':'+uid),...pending.map(g=>g.validity+':'+g.uid)]).size:null;
-   const stale=!audit||clock()-Date.parse(audit.checked_at)>=(scheduled?scheduledCoverageFreshMs(f.kind):POLL_FRESH_MS);
-   const result={name:f.name,kind:f.kind,state:stale?'stale':audit.error?'error':missing?'incomplete':'complete',remote_count:audit?.remote_count??null,archived_count:audit?.proven_count??null,missing_count:missing,checked_at:audit?.checked_at||null,error:audit?.error||''};
-   const indexOnly=gaps.filter(g=>g.index_only_at).length;
-   const absent=gaps.filter(g=>g.source_absent_at).length;
-   if(indexOnly)result.index_only_count=indexOnly;
-   if(absent)result.source_absent_count=absent;
-   const poll=accountPolls.find(x=>x.folder===f.name);
-   if(poll)result.poll={
-    state:clock()-Date.parse(poll.checked_at)>=POLL_FRESH_MS?'stale':poll.error?'error':'ok',
-    checked_at:poll.checked_at,last_success:poll.last_success||null,error:poll.error,
-   };
-   return result;
-  });
-  rows.push(...orphaned.map(s=>({name:s.folder,kind:'archive',state:'incomplete',remote_count:null,archived_count:null,missing_count:unresolvedSourceGaps(JSON.parse(s.gaps_json)).length,checked_at:s.checked_at,error:'source_directory_removed'})));
-  const coverage=!fresh||rows.some(f=>f.state==='stale')?'stale':inventory.state!=='connected'||rows.some(f=>f.state==='error')?'error':rows.some(f=>f.state==='incomplete')?'incomplete':'complete';
-  const primary=rows.find(f=>f.kind==='inbox'&&f.poll)?.poll;
+  const fresh=!!inventory&&now-Date.parse(inventory.checked_at)<(scheduled?SCHEDULED_INVENTORY_FRESH_MS:POLL_FRESH_MS);
+  const inFolder=(list,folder)=>list.find(row=>row.account===account.id&&row.folder===folder.name);
+  const rows=await Promise.all(folders.map(folder=>folderCoverage(db,account.id,folder,{
+   audit:inFolder(audits,folder),source:inFolder(statuses,folder),proof:inFolder(proofs,folder),poll:inFolder(accountPolls,folder),
+   now,freshMs:scheduled?scheduledCoverageFreshMs(folder.kind):POLL_FRESH_MS,
+  })));
+  for(const source of statuses.filter(row=>row.account===account.id&&!folders.some(folder=>folder.name===row.folder))){
+   const row=await folderCoverage(db,account.id,{name:source.folder,kind:'archive'},{source,now});
+   if(row.pending_count)rows.push({...row,state:'pending',checked_at:source.checked_at,error:'source_directory_removed'});
+  }
+  const coverage=rows.some(row=>row.state==='incomplete')?'incomplete'
+   :!fresh?'stale':inventory.state!=='connected'||rows.some(row=>row.state==='error')?'error'
+   :rows.some(row=>row.state==='stale')?'stale':rows.some(row=>row.pending_count)?'pending':'complete';
+  const primary=rows.find(row=>row.kind==='inbox'&&row.poll)?.poll;
   const connection=primary?(primary.state==='stale'?'stale':primary.error==='source_inbox_unavailable'?'error':'connected'):!fresh?'stale':inventory.state;
   accounts.push({id:account.id,address:account.address,discovery:account.imap.discovery||'configured',connection,
    checked_at:primary?.checked_at||inventory?.checked_at||null,last_success:primary?primary.last_success:inventory?.last_success||null,
    error:primary?.error||inventory?.error||'',coverage,folders:rows});
  }
  const unlocated=config.sync?.enabled?(await db.prepare("SELECT COUNT(*) n FROM product_state_intents i WHERE i.state<>'confirmed' AND NOT EXISTS(SELECT 1 FROM product_source_copies c WHERE c.email_id=i.email_id)").first()).n:null;
- return {checked_at:stamp(clock),accounts,unlocated_state_changes:unlocated};
+ return {checked_at:new Date(now).toISOString(),accounts,unlocated_state_changes:unlocated};
+}
+
+async function retainCoverageFailure(db,account,folder,checkedAt,error){
+ await db.prepare("INSERT INTO product_source_audit VALUES(?,?,'',0,0,'[]',?,?) ON CONFLICT(account,folder) DO UPDATE SET checked_at=excluded.checked_at,error=excluded.error")
+  .bind(account,folder,checkedAt,error).run();
 }
 export async function sourceHealthAPI(path,body,store,config,{clock=Date.now}={}){
  const account=config.accounts.find(a=>a.id===body.account);if(!account?.imap)throw Error('source_account_invalid');
@@ -83,21 +136,23 @@ export async function sourceHealthAPI(path,body,store,config,{clock=Date.now}={}
  if(path==='/internal/product/source-coverage'){
   const folders=await sourceFolders(store.db,account),folder=folders.find(f=>f.name===body.folder);
   if(folder&&['source_folder_unavailable','source_imap_quota'].includes(body.error)){
-   const old=await store.db.prepare('SELECT * FROM product_source_audit WHERE account=? AND folder=?').bind(account.id,folder.name).first();
-   await store.db.prepare('INSERT INTO product_source_audit VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,folder) DO UPDATE SET checked_at=excluded.checked_at,error=excluded.error').bind(account.id,folder.name,old?.validity||'',old?.remote_count||0,old?.proven_count||0,old?.missing_json||'[]',stamp(clock),body.error).run();return {ok:true};
+   await retainCoverageFailure(store.db,account.id,folder.name,stamp(clock),body.error);
+   return {ok:true};
   }
   if(!folder||!/^\d+$/.test(body.validity)||!Array.isArray(body.uids)||body.uids.length>1000000||body.uids.some(x=>typeof x!=='string'||!/^\d+$/.test(x))||new Set(body.uids).size!==body.uids.length)throw Error('source_coverage_invalid');
   let membership;
-  if(body.index_checks!==undefined){
-   const checks=body.index_checks;
+  if(body.selected_count!==undefined||body.index_checks!==undefined){
+   const checks=body.index_checks??[];
    if(!Array.isArray(checks)||checks.length>1000||checks.some(x=>!x||typeof x.uid!=='string'||!/^\d+$/.test(x.uid)||typeof x.indexed!=='boolean')||
       new Set(checks.map(x=>x.uid)).size!==checks.length||!Number.isSafeInteger(body.selected_count)||body.selected_count<0)throw Error('source_membership_invalid');
    const live=new Set(body.uids);
-   if(live.size===body.selected_count){
-    membership={checked_at:clock(),present:checks.filter(x=>live.has(x.uid)).map(x=>x.uid),
-                index_only:checks.filter(x=>x.indexed&&!live.has(x.uid)).map(x=>x.uid),
-                absent:checks.filter(x=>!x.indexed&&!live.has(x.uid)).map(x=>x.uid)};
+   if(live.size!==body.selected_count){
+    await retainCoverageFailure(store.db,account.id,folder.name,stamp(clock),'source_inventory_unverified');
+    throw Error('source_inventory_unverified');
    }
+   membership={checked_at:clock(),present:checks.filter(x=>live.has(x.uid)).map(x=>x.uid),
+               index_only:checks.filter(x=>x.indexed&&!live.has(x.uid)).map(x=>x.uid),
+               absent:checks.filter(x=>!x.indexed&&!live.has(x.uid)).map(x=>x.uid)};
   }
   let rows=(await store.db.prepare('SELECT uid FROM product_source_copies WHERE account=? AND folder=? AND validity=?').bind(account.id,folder.name,body.validity).all()).results;
   if(accountSyncEnabled(config,account)&&['sent','drafts'].includes(folder.kind)){
@@ -111,7 +166,7 @@ export async function sourceHealthAPI(path,body,store,config,{clock=Date.now}={}
   if(membership){
    const proof=store.db.prepare('INSERT INTO product_source_membership VALUES(?,?,?,?,?,?) ON CONFLICT(account,folder) DO UPDATE SET validity=excluded.validity,checked_at=excluded.checked_at,index_only_json=excluded.index_only_json,absent_json=excluded.absent_json').bind(account.id,folder.name,body.validity,membership.checked_at,JSON.stringify(membership.index_only),JSON.stringify(membership.absent));
    await store.db.batch([audit,proof]);
-  }else await audit.run();
+  }else await retainCoverageFailure(store.db,account.id,folder.name,checkedAt,'source_inventory_unverified');
   return {missing,remote_count:retained.length,archived_count:retained.length-missing.length,...(membership?{membership}:{})};
  }
  throw Error('not_found');

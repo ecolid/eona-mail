@@ -53,7 +53,19 @@ if(process.env.MAIL_FIXTURE_RICH==='1'||['1','long'].includes(process.env.MAIL_F
 if(['1','long'].includes(process.env.MAIL_FIXTURE_PAINT)){payload.attachments=[{key:'att/fixture-report.pdf',name:'验收附件.pdf',size:32,type:'application/pdf'}];const row=db.db.prepare("SELECT envelope_json FROM mail_drafts WHERE id='draft-one'").get();const meta=JSON.parse(row.envelope_json);meta.attachments=payload.attachments;db.db.prepare("UPDATE mail_drafts SET envelope_json=? WHERE id='draft-one'").run(JSON.stringify(meta));}
 db.db.prepare("INSERT INTO mail_outbox(owner,id,draft_id,draft_rev,payload_json,state,message_id,created_at,updated_at) VALUES('fixture-owner','sent-one','old-draft',1,?,'sent','<sent-one@example.test>','2026-10-21T12:00:00Z','2026-10-21T12:00:00Z')").run(JSON.stringify(payload));
 const env={MAILDB:db,PUBLIC_HOST:'inbox.example.test',ATTACH:{get:async key=>key==='fixture-long-html'?{body:fixtureHTML}:null},MAIL_SENDER:{list:async()=>[{id:'fixture',address:'owner@example.test',name:'示例用户'}],send:async()=>{throw Error('fixture_never_sends')}}};
-if(process.env.MAIL_FIXTURE_HEALTH==='1')env.MAIL_SOURCE_HEALTH=async()=>({checked_at:new Date().toISOString(),accounts:['complete','incomplete','error','stale'].map((state,index)=>({id:'fixture-'+index,address:'account'+index+'@example.test',discovery:'all',connection:state==='error'?'error':state==='stale'?'stale':'connected',coverage:state,checked_at:new Date(Date.now()-(state==='stale'?600000:10000)).toISOString(),folders:[{name:'收件箱',kind:'inbox',state,remote_count:80,archived_count:state==='incomplete'?79:80,missing_count:state==='incomplete'?1:0},{name:'项目资料 / 一个需要自然换行的较长文件夹名称',kind:'archive',state:state==='error'?'error':'complete',remote_count:12,archived_count:12,missing_count:0}]}))});
+if(process.env.MAIL_FIXTURE_HEALTH==='1')env.MAIL_SOURCE_HEALTH=async()=>({
+ checked_at:new Date().toISOString(),
+ accounts:['complete','incomplete','error','stale','pending'].map((state,index)=>{
+  const unknown=state==='error'||state==='stale';
+  return {id:'fixture-'+index,address:'account'+index+'@example.test',discovery:'all',
+   connection:state==='error'?'error':state==='stale'?'stale':'connected',coverage:state,
+   checked_at:new Date(Date.now()-(state==='stale'?600000:10000)).toISOString(),
+   folders:[{name:'收件箱',kind:'inbox',state,remote_count:unknown?null:80,
+    archived_count:unknown?null:state==='incomplete'?79:80,
+    missing_count:unknown?null:state==='incomplete'?1:0,pending_count:state==='pending'?25:0},
+    {name:'项目资料 / 一个需要自然换行的较长文件夹名称',kind:'archive',state:'complete',remote_count:12,archived_count:12,missing_count:0}]};
+ }),
+});
 const identity={authenticated:true,subject:'fixture-owner',email:'fixture@example.test'};
 const journey=process.env.MAIL_FIXTURE_JOURNEYS==='1'?mailJourneyHarness():null;
 if(journey)env.MAIL_SENDER.send=journey.send;

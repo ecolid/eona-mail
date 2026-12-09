@@ -177,7 +177,6 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
     try:
         status,counts=client.select('"'+protocol.modified_utf7(folder['name']).replace('\\','\\\\').replace('"','\\"')+'"',readonly=True)
         if status!='OK':raise ValueError('source_folder_unavailable')
-        exists=counts[0] if counts and isinstance(counts[0],bytes) and counts[0].isdigit() else None
         _,values=client.response('UIDVALIDITY');validity=(values or [None])[0]
         if not validity or not validity.isdigit():raise ValueError('source_uidvalidity_missing')
         validity=validity.decode()
@@ -189,14 +188,14 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
             state.update(validity=validity,last_uid=maximum,backfill_cursor=0,backfill_until=maximum)
             save()  # Old-validity gaps remain unresolved, never reused as new UIDs.
         active_gaps={int(gap['uid']):gap for gap in state['gaps'] if gap['validity']==validity}
-        coverage_uids=inventory.all_uids(client) if audit else None
+        if audit:
+            selected_count,indexed,coverage_uids=inventory.coverage_inventory(client,counts)
+            indexed=set(indexed)
         def coverage(check_membership=False):
             body={'account':account['id'],'folder':folder['name'],'wire_folder':protocol.modified_utf7(folder['name']),
-                  'validity':validity,'uids':[str(uid) for uid in coverage_uids]}
-            if check_membership and active_gaps and exists is not None:
-                indexed=set(coverage_uids)
+                  'validity':validity,'uids':[str(uid) for uid in coverage_uids],'selected_count':selected_count}
+            if check_membership:
                 body['index_checks']=[{'uid':str(uid),'indexed':uid in indexed} for uid in active_gaps]
-                body['selected_count']=int(exists)
             return api.call('/internal/product/source-coverage',body)
         observed=coverage(check_membership=True) if audit else {'missing':[]}
         if audit:
@@ -341,12 +340,13 @@ def workspace_owned_folder(config,account,folder):
 
 def audit_workspace_folder(client,api,account,folder):
     wire=protocol.modified_utf7(folder['name'])
-    status,_=client.select('"'+wire.replace('\\','\\\\').replace('"','\\"')+'"',readonly=True)
+    status,counts=client.select('"'+wire.replace('\\','\\\\').replace('"','\\"')+'"',readonly=True)
     if status!='OK':
         raise ValueError('source_folder_unavailable')
     validity=client.response('UIDVALIDITY')[1][0].decode()
+    selected_count,_,actual=inventory.coverage_inventory(client,counts)
     api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],
-              'wire_folder':wire,'validity':validity,'uids':[str(uid) for uid in inventory.all_uids(client)]})
+              'wire_folder':wire,'validity':validity,'uids':[str(uid) for uid in actual],'selected_count':selected_count})
 
 
 def run_once(config,credentials,api,connect=imaplib.IMAP4_SSL):

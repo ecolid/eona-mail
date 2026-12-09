@@ -85,20 +85,24 @@ test('source-health-truth-states-and-failed-refresh',async({page},info)=>{
   const f=await prepare(page,{port:8793,path:'/journeys'},320,true);
   await pick(f,'settings');await f.locator('[data-settings-tab=sync]').click();
   const panel=f.locator('#mail-settings-panel-sync');
-  await expect(panel.locator('[data-source-account]')).toHaveCount(4);
-  for(const text of ['已覆盖','缺 1 封','连接失败','检查已过期'])await expect(panel).toContainText(text);
+  await expect(panel.locator('[data-source-account]')).toHaveCount(5);
+  for(const text of ['已覆盖','已确认缺 1 封','连接失败','收件状态待确认','有待核记录'])await expect(panel).toContainText(text);
+  const historical=panel.locator('[data-source-account=fixture-4]');
+  await historical.locator('summary').click();
+  await expect(historical).toContainText('待核 25 条');
+  await expect(panel).not.toContainText('缺 25 封');
   const first=panel.locator('details').first();await first.locator('summary').click();
   await expect(first).toHaveAttribute('open','');
   await control(page,'read','fail-once');await panel.locator('[data-refresh-source]').click();
   await expect(panel.locator('[role=status]')).toContainText('暂时无法读取');
-  await expect(panel.locator('[data-source-account]')).toHaveCount(4);
+  await expect(panel.locator('[data-source-account]')).toHaveCount(0);
   await panel.locator('[data-refresh-source]').click();
   await expect(panel.locator('[role=status]')).toBeEmpty();
   await expect(first).toHaveAttribute('open','');
   const geometry=await panel.evaluate(n=>{const box=n.getBoundingClientRect();return {width:n.clientWidth,scrollWidth:n.scrollWidth,overflow:[...n.querySelectorAll('*')].map(x=>({tag:x.tagName,className:x.className,text:x.textContent.slice(0,150),width:x.clientWidth,scrollWidth:x.scrollWidth,left:x.getBoundingClientRect().left,right:x.getBoundingClientRect().right})).filter(x=>x.scrollWidth>x.width+1||x.left<box.left-1||x.right>box.right+1)}});
   await evidence(info,geometry,'source-health-geometry');
   const overflow=geometry.scrollWidth>geometry.width+1;expect(overflow).toBe(false);
-  await evidence(info,{method:'real-health-view-synthetic-provider-states',states:['complete','incomplete','error','stale'],failurePreservesSnapshot:true,retryPreservesDisclosure:true,overflow});
+  await evidence(info,{method:'real-health-view-synthetic-provider-states',states:['complete','incomplete','error','stale','pending'],failureHidesExpiredClaims:true,retryPreservesDisclosure:true,overflow});
 });
 
 test('rich-draft-assets-link-save-and-reopen',async({page},info)=>{

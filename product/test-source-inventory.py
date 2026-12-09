@@ -46,4 +46,21 @@ class Tests(unittest.TestCase):
  def test_complete_uid_set_never_downloads_bodies(self):
   api=API();api.known=['1','2'];client=IMAP([1,2]);oldstate={'validity':'42','last_uid':2,'backfill_cursor':2,'backfill_until':2,'state':'ok'}
   worker.collect_folder(client,api,{'id':'one'},{'name':'INBOX','kind':'inbox'},oldstate,audit=True);self.assertEqual(client.fetched,[])
+ def test_search_residue_uses_only_valid_uid_metadata_or_rejects_the_snapshot(self):
+  client=IMAP([1,2]);client.untagged_responses={'EXISTS':[b'2']}
+  calls=[]
+  def uid(command,*args):
+   calls.append((command,args[-1]))
+   if command=='SEARCH':return 'OK',[b'1 2 25']
+   self.assertEqual(args,('1:*','(UID)'))
+   return 'OK',[b'1 (UID 1)',b'2 (UID 2)']
+  client.uid=uid
+  self.assertEqual(worker.inventory.coverage_inventory(client,[b'2']),(2,[1,2,25],[1,2]))
+  self.assertEqual(calls,[('SEARCH','ALL'),('FETCH','(UID)')])
+  client.uid=lambda cmd,*args: ('OK',[b'1 2 25'] if cmd=='SEARCH' else [b'1 (UID 1)'])
+  with self.assertRaisesRegex(RuntimeError,'inventory_unverified'):
+   worker.inventory.coverage_inventory(client,[b'2'])
+  client.untagged_responses['EXISTS']=[b'3']
+  with self.assertRaisesRegex(RuntimeError,'inventory_unverified'):
+   worker.inventory.coverage_inventory(client,[b'2'])
 if __name__=='__main__':unittest.main()
