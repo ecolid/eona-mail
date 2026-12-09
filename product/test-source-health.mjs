@@ -1,5 +1,6 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';import {mkdtemp,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {openStore} from './store.mjs';import {sourceHealthAPI,sourceHealth} from './source-health.mjs';
+import {sourceAPI} from './source-api.mjs';
 const account={id:'one',address:'owner@example.test',imap:{discovery:'all',folders:[{name:'INBOX',kind:'inbox'}]}};
 const fixture=async t=>{const root=await mkdtemp(join(tmpdir(),'mail-health-')),config={mode:'personal',owner:{id:'owner'},accounts:[account],data_root:root,origin:'http://127.0.0.1:8799'},store=await openStore(config);t.after(async()=>{store.close();await rm(root,{recursive:true,force:true})});return {store,config};};
 test('coverage remains unknown before inventory; new folders are discovered and gaps are counted, not reported healthy',async t=>{
@@ -67,4 +68,44 @@ test('scheduled inbox freshness is independent of full coverage and rolls back t
  await assert.rejects(()=>sourceHealthAPI('/internal/product/source-poll',{...inbox,folder:'Archive',error:''},store,config,options),/source_poll_invalid/);
  await sourceHealthAPI('/internal/product/source-inventory',catalog,store,config,options);
  assert.equal((await read()).folders[0].poll,undefined);
+});
+
+test('validated source membership closes an index discrepancy without closing a missing original',async t=>{
+ const {store,config}=await fixture(t);
+ let time=1000000000000;
+ const options={clock:()=>time,secrets:()=> 'test-source-worker'};
+ const post=(path,body)=>sourceAPI(new Request('http://fixture.test/internal/product/'+path,{
+  method:'POST',headers:{authorization:'Bearer test-source-worker','content-type':'application/json'},body:JSON.stringify(body)
+ }),store,config,options);
+ const scope={account:'one',folder:'INBOX',validity:'1'};
+ const original={historical:true,retry_after:253402300799,attempts:4,reason:'original',validity:'1'};
+ const gaps=[{...original,uid:'7'},{...original,uid:'8'},{...original,uid:'9'}];
+ const status={...scope,state:'error',last_uid:10,backfill_cursor:10,backfill_until:10,gaps};
+ assert.equal((await post('source-inventory',{account:'one',folders:account.imap.folders,state:'connected'})).status,200);
+ assert.equal((await post('source-status',status)).status,200);
+
+ const checks=[{uid:'7',indexed:true},{uid:'8',indexed:true},{uid:'9',indexed:false}];
+ const mismatched=await post('source-coverage',{...scope,uids:['8'],selected_count:2,index_checks:checks});
+ assert.equal((await mismatched.json()).membership,undefined);
+ const checked=await post('source-coverage',{...scope,uids:['8'],selected_count:1,index_checks:checks});
+ const evidence=await checked.json();
+ assert.deepEqual(evidence.membership,{checked_at:time,present:['8'],index_only:['7'],absent:['9']});
+ assert.deepEqual(evidence.missing,['8']);
+ const flag=gap=>({...gap,index_only_at:time,membership_checked_at:time});
+ assert.equal((await post('source-status',{...status,gaps:gaps.map(flag)})).status,409);
+ assert.equal((await post('source-status',{...status,gaps:[flag(gaps[0]),gaps[1],
+  {...gaps[2],source_absent_at:time,membership_checked_at:time}]})).status,200);
+ assert.equal((await post('source-status',{...status,gaps:[gaps[1]]})).status,409);
+ const folder=() => sourceHealth(store.db,config,options).then(health=>health.accounts[0].folders[0]);
+ assert.equal((await folder()).missing_count,1);
+ assert.equal((await folder()).index_only_count,1);
+ assert.equal((await folder()).source_absent_count,1);
+ assert.equal((await folder()).state,'incomplete');
+
+ time+=60_000;
+ await post('source-coverage',{...scope,uids:['7','8'],selected_count:2,index_checks:checks});
+ assert.equal((await folder()).missing_count,2);
+ assert.equal((await post('source-status',status)).status,200);
+ assert.equal((await folder()).index_only_count,undefined);
+ assert.equal((await folder()).source_absent_count,undefined);
 });

@@ -120,6 +120,42 @@ def read_original(client,uid,gmail_metadata=False,*,remaining_bytes=None):
     if not re.search(rb'\bUID\s+'+str(uid).encode()+rb'\b',header):raise ValueError('source_uid_mismatch')
     return header,raw
 
+
+def reconcile_gap_membership(gaps,membership):
+    """Keep membership evidence and reopen a retired UID if it becomes live."""
+    if not membership:
+        # A successful inventory without a complete membership proof leaves
+        # the gap intact. Let the next ordinary audit retry the metadata.
+        checked_at=int(time.time()*1000)
+        for gap in gaps:
+            if gap['retry_after']==PAUSED_RETRY_AT:
+                gap['membership_checked_at']=checked_at
+        return
+    present=set(membership['present'])
+    index_only=set(membership['index_only'])
+    absent=set(membership['absent'])
+    checked_at=membership['checked_at']
+    for gap in gaps:
+        gap['membership_checked_at']=checked_at
+        if gap['uid'] in index_only:
+            gap.pop('source_absent_at',None)
+            gap.setdefault('index_only_at',checked_at)
+            gap['retry_after']=PAUSED_RETRY_AT
+        elif gap['uid'] in present:
+            index_proof=gap.pop('index_only_at',None)
+            absence_proof=gap.pop('source_absent_at',None)
+            if index_proof or absence_proof:
+                gap['retry_after']=0
+                gap.pop('attempts',None)
+                gap.pop('reason',None)
+        elif gap['historical'] and gap['retry_after']==PAUSED_RETRY_AT and gap['uid'] in absent and not gap.get('index_only_at'):
+            gap.setdefault('source_absent_at',checked_at)
+
+
+def gap_needs_original(gap):
+    return not (gap.get('index_only_at') or gap.get('source_absent_at'))
+
+
 def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False,*,phase='all',byte_budget=None):
     if phase not in ('all','incoming','history'):
         raise ValueError('source_phase_invalid')
@@ -130,15 +166,18 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
     state={'account':account['id'],'folder':folder['name'],'validity':old.get('validity',''),'last_uid':old.get('last_uid',0),'backfill_cursor':old.get('backfill_cursor',0),'backfill_until':old.get('backfill_until',0),'state':'error','gaps':gaps}
     new_uids=[]
     def save():
-        state['state']='error' if state['gaps'] else 'backfilling' if state['backfill_cursor']<state['backfill_until'] else 'ok'
+        unresolved=any(map(gap_needs_original,state['gaps']))
+        state['state']='error' if unresolved else 'backfilling' if state['backfill_cursor']<state['backfill_until'] else 'ok'
         api.call('/internal/product/source-status',state)
     def incoming_result():
         pending=any(uid>state['last_uid'] for uid in new_uids) or any(
-            gap['validity']==state['validity'] and not gap['historical'] for gap in state['gaps'])
+            gap['validity']==state['validity'] and not gap['historical'] and gap_needs_original(gap)
+            for gap in state['gaps'])
         return {**state,'new_pending':pending}
     try:
-        status,_=client.select('"'+protocol.modified_utf7(folder['name']).replace('\\','\\\\').replace('"','\\"')+'"',readonly=True)
+        status,counts=client.select('"'+protocol.modified_utf7(folder['name']).replace('\\','\\\\').replace('"','\\"')+'"',readonly=True)
         if status!='OK':raise ValueError('source_folder_unavailable')
+        exists=counts[0] if counts and isinstance(counts[0],bytes) and counts[0].isdigit() else None
         _,values=client.response('UIDVALIDITY');validity=(values or [None])[0]
         if not validity or not validity.isdigit():raise ValueError('source_uidvalidity_missing')
         validity=validity.decode()
@@ -149,11 +188,21 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
             current=uids(client,1);maximum=max(current,default=0)
             state.update(validity=validity,last_uid=maximum,backfill_cursor=0,backfill_until=maximum)
             save()  # Old-validity gaps remain unresolved, never reused as new UIDs.
-        coverage_uids=inventory.all_uids(client) if audit else None
-        def coverage():return api.call('/internal/product/source-coverage',{'account':account['id'],'folder':folder['name'],'wire_folder':protocol.modified_utf7(folder['name']),'validity':validity,'uids':[str(uid) for uid in coverage_uids]})
-        missing=coverage()['missing'] if audit else []
-        attempted=set()
         active_gaps={int(gap['uid']):gap for gap in state['gaps'] if gap['validity']==validity}
+        coverage_uids=inventory.all_uids(client) if audit else None
+        def coverage(check_membership=False):
+            body={'account':account['id'],'folder':folder['name'],'wire_folder':protocol.modified_utf7(folder['name']),
+                  'validity':validity,'uids':[str(uid) for uid in coverage_uids]}
+            if check_membership and active_gaps and exists is not None:
+                indexed=set(coverage_uids)
+                body['index_checks']=[{'uid':str(uid),'indexed':uid in indexed} for uid in active_gaps]
+                body['selected_count']=int(exists)
+            return api.call('/internal/product/source-coverage',body)
+        observed=coverage(check_membership=True) if audit else {'missing':[]}
+        if audit:
+            reconcile_gap_membership(active_gaps.values(),observed.get('membership'))
+        missing=observed['missing']
+        attempted=set()
         new_uids=uids(client,state['last_uid']+1) if incoming else []
         groups=[(False,new_uids[:limit])]
         if history and state['backfill_cursor']<state['backfill_until']:
@@ -176,6 +225,8 @@ def collect_folder(client,api,account,folder,previous=None,limit=100,audit=False
                 active_gaps[uid]=gap
             attempts=gap.get('attempts',0)+1
             paused=permanent or attempts>len(ORIGINAL_RETRY_DELAYS)
+            if paused and gap.get('retry_after')!=PAUSED_RETRY_AT:
+                gap.pop('membership_checked_at',None)
             gap.update(attempts=attempts,reason=reason,retry_after=PAUSED_RETRY_AT if paused
                        else int(time.time())+ORIGINAL_RETRY_DELAYS[attempts-1])
 
@@ -397,19 +448,22 @@ def background_work(config,account,snapshot,last_history,now):
         mirrored=workspace_owned_folder(config,account,folder)
         interval=INBOX_AUDIT_INTERVAL if inbox else OTHER_AUDIT_INTERVAL
         unavailable=bool(audit.get('error'))
-        unavailable_uids={g['uid'] for g in json.loads(state.get('gaps_json','[]'))
-                          if g['validity']==state.get('validity') and (g['retry_after']>now or (inbox and not g['historical']))}
+        gaps=[gap for gap in json.loads(state.get('gaps_json','[]')) if gap['validity']==state.get('validity')]
+        unavailable_uids={g['uid'] for g in gaps if g['retry_after']>now or (inbox and not g['historical'])}
         if unavailable or any(uid not in unavailable_uids for uid in json.loads(audit.get('missing_json','[]'))):
             interval=AUDIT_RETRY_INTERVAL
         audit_due=source_timestamp(audit)+interval
+        if not unavailable and any(g['retry_after']==PAUSED_RETRY_AT and not g.get('membership_checked_at') for g in gaps):
+            # Once at the retry ceiling, check UID membership using coverage
+            # soon. The result costs no additional original download.
+            audit_due=min(audit_due,source_timestamp(audit)+BACKGROUND_INTERVAL)
         if mirrored or unavailable:
             work_due=audit_due
         elif not inbox:
             work_due=min(audit_due,source_timestamp(state)+OTHER_FOLDER_INTERVAL)
         else:
             backfill=state.get('backfill_cursor',0)<state.get('backfill_until',0)
-            historical_gap=any(g['historical'] and g['validity']==state.get('validity')
-                               and g['retry_after']<=now for g in json.loads(state.get('gaps_json','[]')))
+            historical_gap=any(g['historical'] and g['retry_after']<=now for g in gaps)
             history_interval=BACKGROUND_INTERVAL if backfill else HISTORY_INTERVAL
             work_due=min(audit_due,last_history+history_interval) if backfill or historical_gap else audit_due
         if work_due<=now:

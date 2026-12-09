@@ -1,4 +1,4 @@
-import {discardedSourceUids,sourceFolders,sourceHealthAPI} from './source-health.mjs';
+import {discardedSourceUids,sourceFolders,sourceHealthAPI,unresolvedSourceGaps} from './source-health.mjs';
 import {publicAccounts} from './config.mjs';
 import {timingSafeEqual} from 'node:crypto';
 const json=(value,status=200)=>Response.json(value,{status,headers:{'cache-control':'no-store'}});
@@ -45,7 +45,21 @@ export async function sourceAPI(request,store,config,{secrets,runJobs=async()=>[
       const previous=JSON.parse(old?.gaps_json||'[]'),gaps=body.gaps??previous;
       if(!Array.isArray(gaps)||gaps.length>1000||gaps.some(g=>!g||typeof g.uid!=='string'||!/^\d+$/.test(g.uid)||typeof g.validity!=='string'||!/^\d+$/.test(g.validity)||typeof g.historical!=='boolean'||!Number.isSafeInteger(g.retry_after)||g.retry_after<0)||new Set(gaps.map(g=>g.validity+':'+g.uid)).size!==gaps.length)return json({error:'source_gaps_invalid'},400);
       if(gaps.some(g=>('attempts' in g&&(!Number.isSafeInteger(g.attempts)||g.attempts<1))
-                     ||('reason' in g&&!['original','size','archive'].includes(g.reason))))return json({error:'source_gaps_invalid'},400);
+                     ||('reason' in g&&!['original','size','archive'].includes(g.reason))
+                     ||['membership_checked_at','index_only_at','source_absent_at'].some(k=>k in g&&(!Number.isSafeInteger(g[k])||g[k]<=0))
+                     ||(g.source_absent_at&&(!g.historical||g.index_only_at||g.retry_after!==253402300799))))return json({error:'source_gaps_invalid'},400);
+      const gapKey=g=>g.validity+':'+g.uid;
+      const previousGaps=new Map(previous.map(g=>[gapKey(g),g]));
+      const newEvidence=gaps.filter(g=>{
+        const old=previousGaps.get(gapKey(g));
+        return (g.index_only_at&&g.index_only_at!==old?.index_only_at)||(g.source_absent_at&&g.source_absent_at!==old?.source_absent_at);
+      });
+      if(newEvidence.length){
+        const proof=await store.db.prepare('SELECT validity,checked_at,index_only_json,absent_json FROM product_source_membership WHERE account=? AND folder=?').bind(body.account,body.folder).first();
+        const indexedOnly=new Set(JSON.parse(proof?.index_only_json||'[]')),absent=new Set(JSON.parse(proof?.absent_json||'[]'));
+        if(!proof||newEvidence.some(g=>!previousGaps.has(gapKey(g))||g.validity!==proof.validity||
+            (g.index_only_at||g.source_absent_at)!==proof.checked_at||!(g.index_only_at?indexedOnly:absent).has(g.uid)))return json({error:'source_index_evidence_invalid'},409);
+      }
       // A cursor may pass an unavailable original only with a durable gap.
       // Closing a gap requires either a verified original or an explicit, exact discard.
       for(const gap of previous){
@@ -55,8 +69,9 @@ export async function sourceAPI(request,store,config,{secrets,runJobs=async()=>[
             UNION ALL SELECT 1 FROM product_source_discards WHERE account=? AND folder=? AND validity=? AND uid=? LIMIT 1`).bind(...key,...key).first();
         if(!resolved)return json({error:'source_gap_unresolved'},409);
       }
-      const state=gaps.length?'error':body.state;
-      const error=state!=='error'?'':body.error==='source_imap_quota'?'source_imap_quota':gaps.length?'source_original_unavailable':'source_unavailable';
+      const pending=unresolvedSourceGaps(gaps);
+      const state=pending.length?'error':body.state;
+      const error=state!=='error'?'':body.error==='source_imap_quota'?'source_imap_quota':pending.length?'source_original_unavailable':'source_unavailable';
       await store.db.prepare('INSERT INTO product_source_status(account,folder,validity,last_uid,backfill_cursor,backfill_until,state,checked_at,error,gaps_json) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account,folder) DO UPDATE SET validity=excluded.validity,last_uid=excluded.last_uid,backfill_cursor=excluded.backfill_cursor,backfill_until=excluded.backfill_until,state=excluded.state,checked_at=excluded.checked_at,error=excluded.error,gaps_json=excluded.gaps_json').bind(body.account,body.folder,body.validity,body.last_uid,body.backfill_cursor,body.backfill_until,state,new Date(clock()).toISOString(),error,JSON.stringify(gaps)).run();
       return json({ok:true});
     }

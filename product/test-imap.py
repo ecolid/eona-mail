@@ -20,7 +20,7 @@ class IMAP:
     def __init__(self,values=range(1,6)):self.values=list(values);self.validity=b'42';self.bad_select=False;self.fetched=[];self.selected=[];self.sizes={}
     def select(self,name,readonly):
         assert readonly is True;self.selected.append(name)
-        return ('NO' if self.bad_select else 'OK'),[]
+        return ('NO' if self.bad_select else 'OK'),[str(len(self.values)).encode()]
     def list(self):return 'OK',[b'() "/" INBOX',b'(\\Sent) "/" Sent',b'(\\Drafts) "/" Drafts',b'(\\Trash) "/" Trash']
     def response(self,key):return key,[self.validity]
     def uid(self,command,*args):
@@ -314,7 +314,7 @@ class ScheduledCollectorTests(unittest.TestCase):
             'inventories':[{'checked_at':self.stamp(),'folders_json':'[]'}],
             'sources':[{**self.state,'backfill_cursor':2,'checked_at':self.stamp(),
                          'gaps_json':json.dumps([{'uid':'1','validity':'42','historical':True,
-                                                  'retry_after':worker.PAUSED_RETRY_AT}])},
+                                                  'retry_after':worker.PAUSED_RETRY_AT,'membership_checked_at':1000}])},
                         {'folder':'Archive','checked_at':self.stamp(-600)}],
             'audits':[{'folder':'INBOX','checked_at':self.stamp(-950),'missing_json':'["1"]'},
                        {'folder':'Archive','checked_at':self.stamp(-600),'error':'source_folder_unavailable'}],
@@ -322,6 +322,49 @@ class ScheduledCollectorTests(unittest.TestCase):
         self.assertIsNone(worker.background_work(self.config,self.account,snapshot,0,self.now))
         snapshot['audits'][1]['checked_at']=self.stamp(-901)
         self.assertEqual(('folder',self.archive,True),worker.background_work(self.config,self.account,snapshot,0,self.now))
+
+    def test_paused_original_gets_a_single_early_membership_check(self):
+        gap={'uid':'2','validity':'42','historical':True,'retry_after':worker.PAUSED_RETRY_AT}
+        status={**self.state,'backfill_cursor':2,'gaps_json':json.dumps([gap]),'checked_at':self.stamp()}
+        snapshot={'inventories':[{'checked_at':self.stamp(),'folders_json':'[]'}],
+                  'sources':[status,{'folder':'Archive','checked_at':self.stamp()}],
+                  'audits':[{'folder':'INBOX','checked_at':self.stamp(-61),'missing_json':'[]'},
+                            {'folder':'Archive','checked_at':self.stamp(),'missing_json':'[]'}]}
+        self.assertEqual(('folder',self.inbox,True),worker.background_work(self.config,self.account,snapshot,0,self.now))
+        status['gaps_json']=json.dumps([{**gap,'membership_checked_at':self.now*1000}])
+        self.assertIsNone(worker.background_work(self.config,self.account,snapshot,0,self.now))
+
+    def test_search_only_uid_keeps_its_record_and_reopens_when_present(self):
+        api=API()
+        imap=IMAP([1,2])
+        held={'validity':'42','historical':True,'retry_after':worker.PAUSED_RETRY_AT,
+              'attempts':4,'reason':'original'}
+        previous={**self.state,'backfill_cursor':2,'gaps':[{**held,'uid':'2'},{**held,'uid':'3'}]}
+        self.assertEqual(imap.values,[1,2])  # SEARCH returns the stale UID.
+        call=api.call
+        live={'1'}
+        def verified(path,body=None):
+            if path.endswith('/source-coverage'):
+                checks=body.get('index_checks',[])
+                return {'missing':list((live-{'1'})-{r['source']['uid'] for r in api.receipts}),
+                        'membership':{'checked_at':self.now*1000,
+                                      'present':[x['uid'] for x in checks if x['uid'] in live],
+                                      'index_only':[x['uid'] for x in checks if x['indexed'] and x['uid'] not in live],
+                                      'absent':[x['uid'] for x in checks if not x['indexed'] and x['uid'] not in live]}}
+            return call(path,body)
+        api.call=verified
+        first=worker.collect_folder(imap,api,self.account,self.inbox,previous,audit=True,phase='history')
+        self.assertEqual([],imap.fetched)
+        self.assertEqual('ok',first['state'])
+        self.assertEqual(4,first['gaps'][0]['attempts'])
+        self.assertEqual(self.now*1000,first['gaps'][0]['index_only_at'])
+        self.assertEqual(self.now*1000,first['gaps'][1]['source_absent_at'])
+        live.update(('2','3'))
+        imap.values.append(3)
+        recovered=worker.collect_folder(imap,api,self.account,self.inbox,first,audit=True,phase='history')
+        self.assertEqual([2,3],imap.fetched)
+        self.assertEqual([],recovered['gaps'])
+        self.assertTrue(api.receipts[0]['source']['historical'])
 
     def test_shared_archive_cooldown_uses_one_bodyless_probe_before_new_work(self):
         class Clock:

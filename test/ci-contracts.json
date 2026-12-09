@@ -2154,6 +2154,10 @@
         {
           "file": "product/test-source-health.mjs",
           "name": "scheduled inbox freshness is independent of full coverage and rolls back to legacy evidence"
+        },
+        {
+          "file": "product/test-source-health.mjs",
+          "name": "validated source membership closes an index discrepancy without closing a missing original"
         }
       ],
       "python": [
@@ -2196,6 +2200,14 @@
         {
           "file": "product/test-imap.py",
           "name": "test_shared_archive_cooldown_uses_one_bodyless_probe_before_new_work"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_paused_original_gets_a_single_early_membership_check"
+        },
+        {
+          "file": "product/test-imap.py",
+          "name": "test_search_only_uid_keeps_its_record_and_reopens_when_present"
         }
       ]
     }
