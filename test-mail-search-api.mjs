@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import worker,{fetchWithIdentity} from './src/index.js';
 import {SQLiteD1} from './sv/storage.mjs';
+import {actionNeeded} from './src/mail-labels.js';
 function fixture(){
  const db=new SQLiteD1(':memory:');db.db.exec(readFileSync(new URL('./schema.sql',import.meta.url),'utf8'));
  const env={PUBLIC_HOST:'inbox.example.test',MAILDB:db,INBOX_PASSWORD:'fixture-password',READONLY_TOKENS:'fixture-readonly-'.padEnd(40,'x')};
@@ -67,5 +68,48 @@ test('ordinary lists carry a bounded plain-body preview before AI metadata is re
  const page=await(await s.call('/api/emails')).json(),row=page.emails.find(m=>m.id===2);
  assert.equal(row.body_preview,'正文'.repeat(120));assert.equal(row.text_body,undefined);
  const selected=await(await s.call('/api/emails?limit=1&selected_id=2')).json();assert.equal(selected.selected_email.body_preview,row.body_preview);
+ }finally{s.db.close()}
+});
+
+test('pending actions use the code deadline before counting, selecting and paging',async t=>{
+ const s=fixture(), now=Date.UTC(2031,0,2,12,0,0,123);
+ t.mock.timers.enable({apis:['Date'],now});
+ try{
+  const db=s.db.db;
+  const update=db.prepare('UPDATE emails SET ai_action=?,labels_json=? WHERE id=?');
+  const read=async query=>{
+   const response=await s.call('/api/emails?'+query);
+   assert.equal(response.status,200);
+   return response.json();
+  };
+  const code=expires_at=>({action:{kind:'验证码',expires_at}});
+  const iso=delta=>new Date(now+delta).toISOString();
+  update.run(1,null,1);
+  for(const deadline of [iso(-1),iso(0),iso(1),'2031-01-02T20:00:00.123+08:00',undefined,null,'','invalid','now','23:59:59']){
+   const labels=code(deadline);
+   update.run(1,JSON.stringify(labels),2);
+   const expected=actionNeeded(labels,now)===1;
+   const page=await read('action=1&q=sender&selected_id=2&limit=1');
+   assert.equal(page.total,expected?2:1);
+   assert.equal(page.selected_matches,expected);
+   assert.equal(page.emails[0].id,expected?2:1);
+   assert.deepEqual((await read('action=1&offset=1&limit=1')).emails.map(e=>e.id),expected?[1]:[]);
+   assert.deepEqual((await read('action=1&since_id=0')).emails.map(e=>e.id),expected?[1,2]:[1]);
+  }
+  for(const kind of ['回复','确认','付款']){
+   update.run(1,JSON.stringify({action:{kind,expires_at:iso(-1)}}),2);
+   assert.equal((await read('action=1')).total,2);
+  }
+  update.run(0,JSON.stringify(code(iso(1))),2);
+  assert.equal((await read('action=1')).total,1);
+  update.run(1,JSON.stringify(code(iso(0))),2);
+  const snapshot=()=>db.prepare('SELECT * FROM emails ORDER BY id').all();
+  const before=snapshot();
+  assert.equal((await read('action=1')).total,2);
+  t.mock.timers.tick(1);
+  assert.equal((await read('action=1')).total,1);
+  assert.equal((await read('action=0')).total,2);
+  assert.equal((await read('')).total,2);
+  assert.deepEqual(snapshot(),before);
  }finally{s.db.close()}
 });

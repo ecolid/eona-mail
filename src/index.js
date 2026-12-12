@@ -1981,7 +1981,17 @@ async function handleFetch(request, env, trustedIdentity = null) {
     else if (category) { sql += " AND COALESCE(json_extract(labels_json,'$.category'),ai_category) = ?"; binds.push(category); }
     const nature=url.searchParams.get('tag');
     if(nature){sql+=" AND EXISTS(SELECT 1 FROM json_each(json_extract(emails.labels_json,'$.tags')) WHERE value=?)";binds.push(nature);}
-    if (url.searchParams.get('action') === '1') sql += ' AND ai_action = 1';
+    if (url.searchParams.get('action') === '1') {
+      // The label writer emits ISO dates. SQLite also accepts relative times such as now.
+      sql += ` AND ai_action = 1 AND CASE
+        WHEN NOT json_valid(labels_json) THEN 1
+        WHEN json_extract(labels_json,'$.action.kind') = '验证码'
+        THEN json_type(labels_json,'$.action.expires_at') = 'text'
+          AND json_extract(labels_json,'$.action.expires_at') GLOB '????-??-??*'
+          AND julianday(json_extract(labels_json,'$.action.expires_at')) >= julianday(?)
+        ELSE 1 END`;
+      binds.push(new Date().toISOString());
+    }
     let search;try{search=buildMailSearch(q);}catch(error){return json({error:error.message},400);}
     sql+=search.sql;binds.push(...search.args);
     // 机器增量读取按自增 ID 游标推进，避免遗漏晚到邮件或批量导入。

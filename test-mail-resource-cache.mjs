@@ -51,3 +51,16 @@ test('detail state mutations preserve pending HTML and other numeric mail identi
  f.requests[2].resolve({value:{html:'<p>immutable original</p>'}});
  assert.deepEqual(await html,{html:'<p>immutable original</p>'});assert.equal(f.cache.peek('/api/email/12').email.id,12);
 });
+
+test('pending lists revalidate within the navigation TTL and coalesce concurrent reads',async()=>{
+ const f=fixture(),path='/api/emails?folder=inbox&action=1&offset=1';
+ const first=f.cache.read(path);await turn();
+ f.requests[0].resolve({value:{emails:[{id:1}]},etag:'current'});
+ assert.equal((await first).emails.length,1);
+ const a=f.cache.read(path),b=f.cache.read(path);await turn();
+ assert.equal(f.requests.length,2);
+ assert.equal(f.requests[1].options.etag,'current');
+ f.requests[1].resolve({value:{emails:[]},etag:'expired'});
+ assert.deepEqual(await a,{emails:[]});
+ assert.deepEqual(await b,{emails:[]});
+});
