@@ -1,5 +1,10 @@
 // Private, bounded, session-only cache. Navigation reads are immediate; expiry
 // starts one background validation. Explicit refresh and recovery reads await it.
+// A code can expire without a write to the archive. Revalidate only pending lists.
+export function isPendingMailList(path){
+ const url=new URL(path,'https://mail.invalid');
+ return url.pathname==='/api/emails' && url.searchParams.get('action')==='1';
+}
 export function createMailResourceCache(load,{now=Date.now,changed=()=>{},failed=()=>{},limit=80}={}){
  const entries=new Map();let generation=0;
  const keyFor=path=>{const u=new URL(path,'https://mail.invalid');u.searchParams.delete('fresh');return u.pathname+u.search};
@@ -23,7 +28,7 @@ export function createMailResourceCache(load,{now=Date.now,changed=()=>{},failed
  };
  return {
   peek:path=>entries.get(keyFor(path))?.value,
-  async read(path,options={}){if(!ttl(keyFor(path)))return (await load(path,options)).value;const e=entries.get(keyFor(path));if(!options.fresh&&e?.value!==undefined){if(now()-e.at>=ttl(keyFor(path)))refresh(path,options).catch(()=>{});return structuredClone(e.value)}return structuredClone(await refresh(path,options))},
+  async read(path,options={}){if(!ttl(keyFor(path)))return (await load(path,options)).value;const e=entries.get(keyFor(path));if(!options.fresh&&e?.value!==undefined&&!isPendingMailList(path)){if(now()-e.at>=ttl(keyFor(path)))refresh(path,options).catch(()=>{});return structuredClone(e.value)}return structuredClone(await refresh(path,options))},
   invalidate(prefix='',{discard=false}={}){for(const [key,e]of entries)if(matchesScope(key,prefix)){e.at=-Infinity;e.version++;e.pending=null;e.etag=null;if(discard)e.value=undefined}},
   update(prefix,change){for(const [key,e]of entries)if(matchesScope(key,prefix)&&e.value!==undefined)e.value=change(structuredClone(e.value))},
   clear(){generation++;entries.clear()},
@@ -38,4 +43,4 @@ export function mailMutationPrefixes(path){
  if(path.startsWith('/api/email/'))return ['/api/emails',path.replace(/\/[^/]+$/,''),'/api/routes','/api/aliases','/api/search/options','/api/mail-workspace','/api/mail-workspace/correspondence'];
  return [''];
 }
-export function mailResourceCacheBrowserScript(){return createMailResourceCache.toString()+';'+mailMutationPrefixes.toString()+';';}
+export function mailResourceCacheBrowserScript(){return isPendingMailList.toString()+';'+createMailResourceCache.toString()+';'+mailMutationPrefixes.toString()+';';}

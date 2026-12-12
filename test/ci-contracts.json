@@ -251,6 +251,10 @@
         },
         {
           "file": "test-mail-search-api.mjs",
+          "name": "pending actions use the code deadline before counting, selecting and paging"
+        },
+        {
+          "file": "test-mail-search-api.mjs",
           "name": "selected mail membership follows the full predicate rather than the current page"
         },
         {
@@ -2023,6 +2027,10 @@
         {
           "file": "test-mail-resource-cache.mjs",
           "name": "detail state mutations preserve pending HTML and other numeric mail identities"
+        },
+        {
+          "file": "test-mail-resource-cache.mjs",
+          "name": "pending lists revalidate within the navigation TTL and coalesce concurrent reads"
         }
       ],
       "python": [
